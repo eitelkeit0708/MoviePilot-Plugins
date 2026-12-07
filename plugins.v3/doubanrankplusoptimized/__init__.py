@@ -7,6 +7,7 @@ from collections import OrderedDict
 from copy import copy, deepcopy
 from threading import Event, Lock
 from urllib.parse import urlencode, urlsplit
+from types import SimpleNamespace
 from typing import Optional, Tuple, List, Dict, Any, TypedDict, NotRequired
 import time
 import random
@@ -17,7 +18,6 @@ from apscheduler.triggers.cron import CronTrigger
 from enum import Enum
 from pathlib import Path
 
-from app.application.subscription.delete import SubscribeDeletionActor
 from app.schemas import Response
 from app.schemas.types import ChainEventType, MediaSource, MediaType
 from app.sdk.config import settings
@@ -38,6 +38,17 @@ from app.chain.subscribe import SubscribeChain
 from app.chain.media import MediaChain
 from app.chain.mediaserver import MediaServerChain
 
+from .governance import (
+    apply_same_group_affinity,
+    backfill_subscription_baseline,
+    build_strm_work_index,
+    deletion_actor,
+    infer_library_baseline,
+    is_unowned_wash_subscription,
+    parse_strm_roots,
+    preferred_season_group,
+    resolve_optimal_save_path,
+)
 from .recovery import recover_failed_downloads
 from .wash import SUBSCRIPTION_DAYS, WASH_DAYS, library_missing, ready_to_finish, release_finished, wash_days, wash_due
 
@@ -109,7 +120,7 @@ class DoubanRankPlusOptimized(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/eitelkeit0708/MoviePilot-Plugins/main/icons/DouBanRankPlus.png"
     # 插件版本
-    plugin_version = "2.3.2"
+    plugin_version = "2.4.0"
     legacy_plugin_names = ("豆瓣榜单Plus优化版",)
     media_cache_ttl = 86400
     media_cache_maxsize = 1024
@@ -131,7 +142,11 @@ class DoubanRankPlusOptimized(_PluginBase):
         Status.PROCESS_FAILED.value, Status.YEAR_UNKNOWN.value, Status.RATING_UNKNOWN.value,
         Status.SEASON_UNKNOWN.value, Status.IDENTITY_MISMATCH.value,
     }
-    _successful_statuses = {Status.SUBSCRIPTION_ADDED.value, Status.SUBSCRIPTION_EXISTS.value}
+    _successful_statuses = {
+        Status.SUBSCRIPTION_ADDED.value,
+        Status.SUBSCRIPTION_EXISTS.value,
+        Status.MEDIA_EXISTS.value,
+    }
 
     subscribechain: SubscribeChain
     mediachain: MediaChain
@@ -160,6 +175,13 @@ class DoubanRankPlusOptimized(_PluginBase):
     _history_type: str = HistoryDataType.LATEST.value
     _is_exit_ip_rate_limit: bool = False
     _is_only_movies: bool = False
+    _seed_library_baseline: bool = True
+    _smart_pool_routing: bool = True
+    _same_group_affinity: bool = True
+    _manage_unowned_wash: bool = True
+    _strm_roots: str = ""
+    _main_tv_save_path: str = ""
+    _updating_tv_save_path: str = ""
 
     _migrate_from_url = ""
     _migrate_api_token = ""
@@ -177,6 +199,10 @@ class DoubanRankPlusOptimized(_PluginBase):
         self._subscription_days = SUBSCRIPTION_DAYS.copy()
         self._media_cache = OrderedDict()
         self._media_cache_lock = Lock()
+        self._task_work_index = None
+        self._successful_targets = set()
+        self._subscribed_targets = set()
+        self._media_exists_targets = set()
 
     @property
     def _plugin_id(self):
@@ -257,6 +283,13 @@ class DoubanRankPlusOptimized(_PluginBase):
         self._is_exit_ip_rate_limit = config.get(
             "is_exit_ip_rate_limit", False
         )
+        self._seed_library_baseline = config.get("seed_library_baseline", True)
+        self._smart_pool_routing = config.get("smart_pool_routing", True)
+        self._same_group_affinity = config.get("same_group_affinity", True)
+        self._manage_unowned_wash = config.get("manage_unowned_wash", True)
+        self._strm_roots = str(config.get("strm_roots") or "").strip()
+        self._main_tv_save_path = str(config.get("main_tv_save_path") or "").strip()
+        self._updating_tv_save_path = str(config.get("updating_tv_save_path") or "").strip()
 
         # V3：先幂等迁移历史主身份，再启动任何定时/一次性任务。
         self.__migrate_history()
@@ -359,6 +392,8 @@ class DoubanRankPlusOptimized(_PluginBase):
             stats["migrated"] += 1
         # Rebuild target index from the migrated records so known successes stay known.
         targets = set()
+        subscribed = set()
+        media_exists = set()
         for record in migrated:
             if not isinstance(record, dict):
                 continue
@@ -368,14 +403,25 @@ class DoubanRankPlusOptimized(_PluginBase):
                 if not isinstance(result, dict):
                     continue
                 target = self.__target_key(record, result.get("season"))
-                if target and result.get("status") in self._successful_statuses:
+                status_val = result.get("status")
+                if target and status_val in self._successful_statuses:
                     targets.add(target)
+                    if status_val == Status.MEDIA_EXISTS.value:
+                        media_exists.add(target)
+                    else:
+                        subscribed.add(target)
             if not record.get("season_results") and record.get("type") == MediaType.MOVIE.value \
                     and record.get("status") in self._successful_statuses:
                 target = self.__target_key(record, None)
                 if target:
                     targets.add(target)
+                    if record.get("status") == Status.MEDIA_EXISTS.value:
+                        media_exists.add(target)
+                    else:
+                        subscribed.add(target)
         self._successful_targets = targets
+        self._subscribed_targets = subscribed
+        self._media_exists_targets = media_exists
         if migrated != history:
             # Persist migrated rows only after the backup has been written.
             self.save_data("history", migrated)
@@ -486,7 +532,15 @@ class DoubanRankPlusOptimized(_PluginBase):
         return tuple(f"{name} ({self._plugin_id})" for name in names)
 
     def _owns_subscription(self, subscribe) -> bool:
-        return bool(subscribe and getattr(subscribe, "username", None) in self._subscription_owners)
+        if not subscribe:
+            return False
+        if getattr(subscribe, "username", None) in self._subscription_owners:
+            return True
+        return (
+            self._manage_unowned_wash
+            and self._plugin_id == "DoubanRankPlusOptimized"
+            and is_unowned_wash_subscription(subscribe)
+        )
 
     def _check_completion(self, subscribe, media, now):
         library = MediaServerChain()
@@ -533,6 +587,72 @@ class DoubanRankPlusOptimized(_PluginBase):
                     self._media_cache.popitem(last=False)
         return meta, media
 
+    @staticmethod
+    def _apply_subscription_classification(media, subscribe):
+        if media is None or subscribe is None:
+            return media
+        try:
+            from app.chain.subscribe.metadata import apply_subscription_classification
+
+            return apply_subscription_classification(media, subscribe)
+        except Exception:
+            return media
+
+    @staticmethod
+    def _load_default_filter_groups(mtype: MediaType) -> Optional[List[str]]:
+        try:
+            from app.application.configuration import get_configured_system_config
+            from app.schemas.types import SystemConfigKey
+
+            key = (
+                getattr(SystemConfigKey, "DefaultMovieSubscribeConfig", None)
+                if mtype == MediaType.MOVIE
+                else getattr(SystemConfigKey, "DefaultTvSubscribeConfig", None)
+            )
+            if key is None:
+                return None
+            cfg = get_configured_system_config().get(key)
+            if isinstance(cfg, dict) and cfg.get("filter_groups"):
+                return [str(g) for g in cfg["filter_groups"] if g]
+        except Exception:
+            pass
+        return None
+
+    @eventmanager.register(ChainEventType.ResourceSelection)
+    def on_resource_selection(self, event):
+        try:
+            data = getattr(event, "event_data", None)
+            if not self._enabled or not self._same_group_affinity or self._event.is_set() or not data:
+                return
+            contexts = (
+                getattr(data, "updated_contexts", None)
+                if getattr(data, "updated", False)
+                else getattr(data, "contexts", None)
+            )
+            if not isinstance(contexts, list) or len(contexts) <= 1:
+                return
+            first_ctx = contexts[0]
+            media = getattr(first_ctx, "media_info", None)
+            meta = getattr(first_ctx, "meta_info", None)
+            if not media or not meta or getattr(media, "type", None) != MediaType.TV:
+                return
+            season = getattr(meta, "begin_season", None)
+            if season is None:
+                return
+            source, media_id = resolve_media_identity(media=media)
+            if not source or not media_id:
+                return
+            preferred = preferred_season_group(source.value, str(media_id), season)
+            if not preferred:
+                return
+            updated = apply_same_group_affinity(contexts, preferred)
+            if updated:
+                data.updated = True
+                data.updated_contexts = updated
+                data.source = self._plugin_id
+        except Exception as error:
+            logger.debug(f"豆瓣同档制作组亲和筛选跳过（{type(error).__name__}）")
+
     @eventmanager.register(ChainEventType.SubscribeCompletionCheck)
     def check_subscription_completion(self, event):
         data = event.event_data
@@ -564,20 +684,52 @@ class DoubanRankPlusOptimized(_PluginBase):
         if not self._enabled or not self._task_lock.acquire(blocking=False):
             return
         try:
-            page_number = 1
             subscription_ids = set()
+            sort_spec = {"field": "id", "direction": "asc"}
+            multi_page = False
+            if self._manage_unowned_wash and self._plugin_id == "DoubanRankPlusOptimized":
+                page_number = 1
+                while not self._event.is_set():
+                    page = list_subscriptions({"states": ("N", "R", "P")},
+                                              {"page": page_number, "count": 100, "sort": sort_spec})
+                    for row in page.items:
+                        if is_unowned_wash_subscription(row):
+                            subscription_ids.add(row.id)
+                    if not page.has_next:
+                        break
+                    multi_page = True
+                    page_number += 1
+            page_number = 1
             while not self._event.is_set():
                 page = list_subscriptions({"usernames": self._subscription_owners},
-                                          {"page": page_number, "count": 100})
+                                          {"page": page_number, "count": 100, "sort": sort_spec})
                 subscription_ids.update(row.id for row in page.items)
                 if not page.has_next:
                     break
+                multi_page = True
                 page_number += 1
             if self._event.is_set():
                 return
 
+            strm_roots = parse_strm_roots(self._strm_roots, allow_default=bool(self._enabled))
+            work_index = (
+                build_strm_work_index(strm_roots, self._event)
+                if self._seed_library_baseline and strm_roots
+                else {}
+            )
             anchors = self.get_data("wash_ready_since") or {}
-            next_anchors = {key: record for key, record in anchors.items() if int(key) in subscription_ids}
+            next_anchors = {}
+            for key, record in anchors.items():
+                try:
+                    sub_id = int(key)
+                except (TypeError, ValueError):
+                    continue
+                if sub_id in subscription_ids:
+                    next_anchors[key] = record
+                elif multi_page:
+                    still = self.subscribechain.subscription_repository.get(sub_id)
+                    if still is not None and self._owns_subscription(still):
+                        next_anchors[key] = record
             expirations = self.get_data("subscription_expirations") or {}
             for key, record in expirations.items():
                 if record["status"] == "pending" and int(key) not in subscription_ids:
@@ -602,22 +754,45 @@ class DoubanRankPlusOptimized(_PluginBase):
                     if record and record["scope"][:5] != scope[:5]:
                         next_anchors.pop(key, None)
                         record = None
-                    natural_completion = self.subscribechain.is_best_version_complete(subscribe) if is_wash else True
                     now = datetime.datetime.now()
                     meta, media = self._recognize_subscription(subscribe)
+                    media = self._apply_subscription_classification(media, subscribe)
                     library = MediaServerChain()
                     today = now.date()
                     missing = library_missing(subscribe, media, library, self.mediachain)
+                    if is_wash and self._seed_library_baseline and media is not None and missing is not None:
+                        sub_groups = getattr(subscribe, "filter_groups", None)
+                        baseline = infer_library_baseline(
+                            self.subscribechain,
+                            media,
+                            season=subscribe.season,
+                            total_episode=subscribe.total_episode,
+                            strm_roots=strm_roots,
+                            rule_groups=list(sub_groups) if sub_groups else None,
+                            work_index=work_index,
+                        )
+                        if baseline and backfill_subscription_baseline(
+                            self.subscribechain,
+                            subscribe,
+                            baseline,
+                            self._subscription_owner,
+                            missing=missing,
+                        ):
+                            refreshed_sub = self.subscribechain.subscription_repository.get(subscription_id)
+                            if refreshed_sub is not None:
+                                subscribe = refreshed_sub
+                    natural_completion = self.subscribechain.is_best_version_complete(subscribe) if is_wash else True
                     finished = missing == set() and release_finished(subscribe, media, self.mediachain, today)
                     if not finished and missing == set() and subscribe.type == MediaType.MOVIE.value:
                         meta, refreshed = self._recognize_subscription(subscribe, refresh=True)
                         if refreshed is not None:
-                            media = refreshed
+                            media = self._apply_subscription_classification(refreshed, subscribe)
                             missing = library_missing(subscribe, media, library, self.mediachain)
                             finished = missing == set() and release_finished(subscribe, media, self.mediachain, today)
                     if not finished:
                         days = self._subscription_days[mode.replace("_wash_", "_subscription_")]
-                        last_activity = None if is_wash else subscribe.last_update
+                        is_unowned = not str(getattr(subscribe, "username", None) or "").strip()
+                        last_activity = subscribe.last_update if (not is_wash or is_unowned) else None
                         if not record and subscribe.date and wash_due(subscribe.date, last_activity, days, now):
                             if self.subscribechain.subscription_repository.get(subscription_id) != subscribe or self._event.is_set():
                                 continue
@@ -628,7 +803,7 @@ class DoubanRankPlusOptimized(_PluginBase):
                             self.save_data("subscription_expirations", expirations)
                             with self.subscribechain.sync_subscription_delete_scope() as command:
                                 removed = command.execute(subscription_id,
-                                                          SubscribeDeletionActor(subscribe.username, False))
+                                                          deletion_actor(subscribe, self._subscription_owner))
                             if removed:
                                 expirations[key]["status"] = "removed"
                                 self.save_data("subscription_expirations", expirations)
@@ -800,6 +975,105 @@ class DoubanRankPlusOptimized(_PluginBase):
                                             "props": {
                                                 "model": "clear_unrecognized",
                                                 "label": "清理未识别历史",
+                                            },
+                                        }
+                                    ],
+                                },
+                                {
+                                    "component": "VCol",
+                                    "props": {"cols": 6, "md": 4},
+                                    "content": [
+                                        {
+                                            "component": "VSwitch",
+                                            "props": {
+                                                "model": "seed_library_baseline",
+                                                "label": "库内质量基线回填",
+                                            },
+                                        }
+                                    ],
+                                },
+                                {
+                                    "component": "VCol",
+                                    "props": {"cols": 6, "md": 4},
+                                    "content": [
+                                        {
+                                            "component": "VSwitch",
+                                            "props": {
+                                                "model": "smart_pool_routing",
+                                                "label": "追更/完结双池路由",
+                                            },
+                                        }
+                                    ],
+                                },
+                                {
+                                    "component": "VCol",
+                                    "props": {"cols": 6, "md": 4},
+                                    "content": [
+                                        {
+                                            "component": "VSwitch",
+                                            "props": {
+                                                "model": "same_group_affinity",
+                                                "label": "同档制作组亲和",
+                                            },
+                                        }
+                                    ],
+                                },
+                                {
+                                    "component": "VCol",
+                                    "props": {"cols": 6, "md": 4},
+                                    "content": [
+                                        {
+                                            "component": "VSwitch",
+                                            "props": {
+                                                "model": "manage_unowned_wash",
+                                                "label": "纳管无署名洗版订阅",
+                                            },
+                                        }
+                                    ],
+                                },
+                            ],
+                        },
+                        {
+                            "component": "VRow",
+                            "content": [
+                                {
+                                    "component": "VCol",
+                                    "props": {"cols": 12, "md": 4},
+                                    "content": [
+                                        {
+                                            "component": "VTextField",
+                                            "props": {
+                                                "model": "strm_roots",
+                                                "label": "STRM 媒体库根目录（留空自动）",
+                                                "placeholder": "/vol2/1000/strm/115/media",
+                                            },
+                                        }
+                                    ],
+                                },
+                                {
+                                    "component": "VCol",
+                                    "props": {"cols": 12, "md": 4},
+                                    "content": [
+                                        {
+                                            "component": "VTextField",
+                                            "props": {
+                                                "model": "main_tv_save_path",
+                                                "label": "电视剧完结主库下载路径（留空自动）",
+                                                "placeholder": "留空按目录配置自动匹配",
+                                            },
+                                        }
+                                    ],
+                                },
+                                {
+                                    "component": "VCol",
+                                    "props": {"cols": 12, "md": 4},
+                                    "content": [
+                                        {
+                                            "component": "VTextField",
+                                            "props": {
+                                                "model": "updating_tv_save_path",
+                                                "label": "电视剧连载追更下载路径（留空自动）",
+                                                "placeholder": "留空按目录配置自动匹配",
                                             },
                                         }
                                     ],
@@ -1142,6 +1416,13 @@ class DoubanRankPlusOptimized(_PluginBase):
                 "is_only_movies": False,
                 "history_type": HistoryDataType.LATEST.value,
                 "is_exit_ip_rate_limit": False,
+                "seed_library_baseline": True,
+                "smart_pool_routing": True,
+                "same_group_affinity": True,
+                "manage_unowned_wash": True,
+                "strm_roots": "",
+                "main_tv_save_path": "",
+                "updating_tv_save_path": "",
                 "migrate_from_url": "",
                 "migrate_api_token": "",
                 "migrate_once": False,
@@ -1525,7 +1806,10 @@ class DoubanRankPlusOptimized(_PluginBase):
     @classmethod
     def __can_retry(cls, history):
         return history.get("status") in cls._retryable_statuses | {
-            Status.PARTIAL_SUCCESS.value, Status.YEAR_NOT_MATCH.value, Status.RATING_NOT_MATCH.value,
+            Status.PARTIAL_SUCCESS.value,
+            Status.YEAR_NOT_MATCH.value,
+            Status.RATING_NOT_MATCH.value,
+            Status.MEDIA_EXISTS.value,
         }
 
     def retry_history(self, payload: Dict[str, str]):
@@ -1613,6 +1897,13 @@ class DoubanRankPlusOptimized(_PluginBase):
             "sleep_time": f"{self._min_sleep_time},{self._max_sleep_time}",
             "history_type": self._history_type,
             "is_exit_ip_rate_limit": self._is_exit_ip_rate_limit,
+            "seed_library_baseline": self._seed_library_baseline,
+            "smart_pool_routing": self._smart_pool_routing,
+            "same_group_affinity": self._same_group_affinity,
+            "manage_unowned_wash": self._manage_unowned_wash,
+            "strm_roots": self._strm_roots,
+            "main_tv_save_path": self._main_tv_save_path,
+            "updating_tv_save_path": self._updating_tv_save_path,
             "migrate_from_url": self._migrate_from_url.rstrip("/"),
             "migrate_api_token": self._migrate_api_token,
             "migrate_once": self._migrate_once,
@@ -1738,57 +2029,68 @@ class DoubanRankPlusOptimized(_PluginBase):
 
         history_by_key = {}
         self._successful_targets = set()
+        self._subscribed_targets = set()
+        self._media_exists_targets = set()
         self._next_item_at = 0
-        for record in history:
-            if not isinstance(record, dict):
-                continue
-            self.__remember_successes(record)
-            for key in self.__history_keys(record):
-                incumbent = history_by_key.get(key)
-                if incumbent is None or self.__history_priority(record) > self.__history_priority(incumbent):
-                    history_by_key[key] = record
-        requested = {h["unique"] for h in history if isinstance(h, dict) and h.get("manual_retry")}
-        # 新版历史已有原条目，单条重试直接复用；旧历史才需要从榜单重新查找。
-        fetch_rss = not retry_only or any(not history_by_key[key].get("rss_info") for key in requested)
-        processed = set()
-        contexts = {}
-        for addr_index, source in enumerate(addr_list):
-            if not source or self._event.is_set():
-                continue
-            try:
-                rss_url, type_hint = self.__parse_rss_config(source)
-                if not rss_url:
+        roots_for_task = parse_strm_roots(self._strm_roots, allow_default=bool(self._enabled))
+        self._task_work_index = (
+            build_strm_work_index(roots_for_task, self._event)
+            if (self._seed_library_baseline or self._smart_pool_routing) and roots_for_task
+            else None
+        )
+        try:
+            for record in history:
+                if not isinstance(record, dict):
                     continue
-                rss_type = {"movie": MediaType.MOVIE, "tv": MediaType.TV}.get(
-                    (type_hint or "").lower()
-                )
-                addr_info = self.__get_info_addr(rss_url)
-                context = dict(addr_info, source=source, rss_type=rss_type)
-                contexts[source] = context
-                rss_infos = self.__get_rss_info(addr_info.get("addr")) if fetch_rss else []
-                logger.info(f"榜单 {addr_index + 1}/{len(addr_list)} 获取到 {len(rss_infos)} 条数据")
-                for rss_info in rss_infos:
-                    if self._event.is_set():
-                        return
-                    rss_info = self.__apply_type_hint(rss_info, rss_type)
-                    if retry_only:
-                        record = self.__find_history(history_by_key, rss_info) if isinstance(rss_info, dict) else {}
-                        if not record or record.get("unique") not in requested:
-                            continue
-                    self.__dispatch_item(rss_info, context, history, history_by_key, processed)
-            except Exception as error:
-                logger.error(f"处理RSS地址 {source} 失败: {error}")
+                self.__remember_successes(record)
+                for key in self.__history_keys(record):
+                    incumbent = history_by_key.get(key)
+                    if incumbent is None or self.__history_priority(record) > self.__history_priority(incumbent):
+                        history_by_key[key] = record
+            requested = {h["unique"] for h in history if isinstance(h, dict) and h.get("manual_retry")}
+            # 新版历史已有原条目，单条重试直接复用；旧历史才需要从榜单重新查找。
+            fetch_rss = not retry_only or any(not history_by_key[key].get("rss_info") for key in requested)
+            processed = set()
+            contexts = {}
+            for addr_index, source in enumerate(addr_list):
+                if not source or self._event.is_set():
+                    continue
+                try:
+                    rss_url, type_hint = self.__parse_rss_config(source)
+                    if not rss_url:
+                        continue
+                    rss_type = {"movie": MediaType.MOVIE, "tv": MediaType.TV}.get(
+                        (type_hint or "").lower()
+                    )
+                    addr_info = self.__get_info_addr(rss_url)
+                    context = dict(addr_info, source=source, rss_type=rss_type)
+                    contexts[source] = context
+                    rss_infos = self.__get_rss_info(addr_info.get("addr")) if fetch_rss else []
+                    logger.info(f"榜单 {addr_index + 1}/{len(addr_list)} 获取到 {len(rss_infos)} 条数据")
+                    for rss_info in rss_infos:
+                        if self._event.is_set():
+                            return
+                        rss_info = self.__apply_type_hint(rss_info, rss_type)
+                        if retry_only:
+                            record = self.__find_history(history_by_key, rss_info) if isinstance(rss_info, dict) else {}
+                            if not record or record.get("unique") not in requested:
+                                continue
+                        self.__dispatch_item(rss_info, context, history, history_by_key, processed)
+                except Exception as error:
+                    logger.error(f"处理RSS地址 {source} 失败: {error}")
 
-        # 失败条目即使退出榜单仍可重试；来源移除后不再自动处理。
-        for previous in list(history):
-            if self._event.is_set():
-                return
-            if not isinstance(previous, dict):
-                continue
-            context = contexts.get(previous.get("source"))
-            if context and previous.get("rss_info") and (not retry_only or previous.get("unique") in requested):
-                self.__dispatch_item(previous["rss_info"], context, history, history_by_key, processed)
-        logger.info("所有榜单RSS刷新完成")
+            # 失败条目即使退出榜单仍可重试；来源移除后不再自动处理。
+            for previous in list(history):
+                if self._event.is_set():
+                    return
+                if not isinstance(previous, dict):
+                    continue
+                context = contexts.get(previous.get("source"))
+                if context and previous.get("rss_info") and (not retry_only or previous.get("unique") in requested):
+                    self.__dispatch_item(previous["rss_info"], context, history, history_by_key, processed)
+            logger.info("所有榜单RSS刷新完成")
+        finally:
+            self._task_work_index = None
 
     @classmethod
     def __legacy_unique(cls, rss_info):
@@ -1863,8 +2165,13 @@ class DoubanRankPlusOptimized(_PluginBase):
             results = [{"season": None, "status": record.get("status")}]
         for result in results:
             target = self.__target_key(record, result.get("season"))
-            if target and result.get("status") in self._successful_statuses:
+            status_val = result.get("status")
+            if target and status_val in self._successful_statuses:
                 self._successful_targets.add(target)
+                if status_val == Status.MEDIA_EXISTS.value:
+                    self._media_exists_targets.add(target)
+                else:
+                    self._subscribed_targets.add(target)
 
     @classmethod
     def __retry_due(cls, result, now):
@@ -2070,18 +2377,36 @@ class DoubanRankPlusOptimized(_PluginBase):
                 break
             key = str(season) if season is not None else "movie"
             old_result = deepcopy(results[key])
-            if old_result.get("status") in self._successful_statuses:
+            manual_retry_media = (
+                bool(previous.get("manual_retry"))
+                and old_result.get("status") == Status.MEDIA_EXISTS.value
+            )
+            if old_result.get("status") in self._successful_statuses and not manual_retry_media:
                 continue
             if not previous.get("manual_retry") and not self.__retry_due(old_result, time.time()):
                 continue
             try:
                 target = self.__target_key(identity, season)
-                if target in self._successful_targets:
-                    status, message = Status.SUBSCRIPTION_EXISTS, "相同媒体和季度已有成功处理记录"
+                if target in self._successful_targets and not manual_retry_media:
+                    if target in self._media_exists_targets and target not in self._subscribed_targets:
+                        status, message = Status.MEDIA_EXISTS, "媒体库已存在最高优先级版本"
+                    else:
+                        status, message = Status.SUBSCRIPTION_EXISTS, "相同媒体和季度已有成功处理记录"
                 elif is_tv and not seasons_info.get(season, {}).get("episodes"):
                     status, message = Status.SEASON_UNKNOWN, "MP 尚未提供有效集数"
                 else:
                     status, message = self.__checke_and_add_subscribe(meta, mediainfo, season, save_path)
+                    if target:
+                        if status in (Status.SUBSCRIPTION_ADDED, Status.SUBSCRIPTION_EXISTS):
+                            self._successful_targets.add(target)
+                            self._subscribed_targets.add(target)
+                            self._media_exists_targets.discard(target)
+                        elif status == Status.MEDIA_EXISTS:
+                            self._successful_targets.add(target)
+                            self._media_exists_targets.add(target)
+                        elif manual_retry_media:
+                            self._successful_targets.discard(target)
+                            self._media_exists_targets.discard(target)
             except Exception as error:
                 logger.error(f"{mediainfo.title_year} 季度 {season} 添加订阅异常: {error}")
                 status, message = Status.SUBSCRIPTION_FAILED, f"添加订阅异常：{type(error).__name__}"
@@ -2275,8 +2600,12 @@ class DoubanRankPlusOptimized(_PluginBase):
         failed = sum(status in cls._retryable_statuses for status in statuses)
         skipped = len(results) - success - failed
         if success == len(results):
-            status = (Status.SUBSCRIPTION_ADDED.value if Status.SUBSCRIPTION_ADDED.value in statuses
-                      else Status.SUBSCRIPTION_EXISTS.value)
+            if Status.SUBSCRIPTION_ADDED.value in statuses:
+                status = Status.SUBSCRIPTION_ADDED.value
+            elif Status.SUBSCRIPTION_EXISTS.value in statuses:
+                status = Status.SUBSCRIPTION_EXISTS.value
+            else:
+                status = Status.MEDIA_EXISTS.value
         elif success:
             status = Status.PARTIAL_SUCCESS.value
         elif len(set(statuses)) == 1:
@@ -2348,6 +2677,56 @@ class DoubanRankPlusOptimized(_PluginBase):
             row.get("season_number") == season and row.get("episode_count")
             for row in getattr(mediainfo, "season_info", None) or []
         ) else {}
+        strm_roots = parse_strm_roots(self._strm_roots, allow_default=bool(self._enabled))
+        baseline = None
+        if self._seed_library_baseline and (strm_roots or self._task_work_index is not None):
+            inferred_total = episode_total
+            if mediainfo.type == MediaType.TV and not inferred_total:
+                inferred_total = self.__season_catalog(mediainfo).get(season, {}).get("episodes")
+            if self.mediachain.media_exists(mediainfo=mediainfo) is not None:
+                baseline = infer_library_baseline(
+                    self.subscribechain,
+                    mediainfo,
+                    season=season,
+                    total_episode=inferred_total,
+                    strm_roots=strm_roots,
+                    rule_groups=self._load_default_filter_groups(mediainfo.type),
+                    work_index=self._task_work_index,
+                )
+            if baseline and baseline.get("complete") and baseline.get("current_priority") == 100:
+                pseudo_sub = SimpleNamespace(
+                    type=mediainfo.type.value,
+                    media_source=media_source.value,
+                    media_id=str(media_id),
+                    season=season,
+                    total_episode=inferred_total,
+                    start_episode=1,
+                    episode_group=None,
+                )
+                if ready_to_finish(pseudo_sub, mediainfo, MediaServerChain(), self.mediachain, datetime.datetime.now().date()):
+                    logger.info(f"{mediainfo.title_year} 媒体库已存在最高优先级完整版本，跳过洗版订阅")
+                    return Status.MEDIA_EXISTS, "媒体库已存在最高优先级版本"
+        target_save_path = save_path
+        if self._smart_pool_routing and mediainfo.type == MediaType.TV:
+            target_save_path = resolve_optimal_save_path(
+                save_path,
+                mediainfo,
+                self.mediachain,
+                season=season,
+                today=datetime.datetime.now().date(),
+                strm_roots=strm_roots,
+                main_tv_path=self._main_tv_save_path,
+                updating_tv_path=self._updating_tv_save_path,
+                work_index=self._task_work_index,
+                allow_host_discovery=bool(self._enabled),
+            )
+        baseline_options: Dict[str, Any] = {}
+        if baseline:
+            baseline_options["current_priority"] = baseline["current_priority"]
+            if mediainfo.type == MediaType.TV and baseline.get("episode_priority") is not None:
+                baseline_options["episode_priority"] = baseline["episode_priority"]
+                baseline_options["note"] = baseline["note"]
+                baseline_options["lack_episode"] = baseline["lack_episode"]
         subscribe_id, message = self.subscribechain.add(
             title=subscription_title,
             year=mediainfo.year,
@@ -2357,11 +2736,25 @@ class DoubanRankPlusOptimized(_PluginBase):
             season=season,
             exist_ok=True,
             username=self._subscription_owner,
-            save_path=save_path,
+            save_path=target_save_path,
             best_version=1,
             best_version_full=0,
             **episode_options,
+            **baseline_options,
         )
+        if subscribe_id and baseline and message != "订阅已存在":
+            created = None
+            repo = getattr(self.subscribechain, "subscription_repository", None)
+            if repo is not None and hasattr(repo, "get"):
+                created = repo.get(subscribe_id)
+            if created is not None:
+                backfill_subscription_baseline(
+                    self.subscribechain,
+                    created,
+                    baseline,
+                    self._subscription_owner,
+                    require_library_verified=False,
+                )
         if not subscribe_id:
             if mediainfo.type == MediaType.TV and (
                 message == "媒体信息中没有季集信息" or message == f"未获取到第 {season} 季的总集数"

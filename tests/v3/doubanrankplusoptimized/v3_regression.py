@@ -85,8 +85,18 @@ def load_plugin(module_name="app.plugins.doubanrankplusoptimized"):
         "apscheduler.schedulers.background": {"BackgroundScheduler": Mock},
         "apscheduler.triggers.cron": {"CronTrigger": Mock()},
         "app.schemas": {"Response": Response},
-        "app.schemas.types": {"MediaType": MediaType, "MediaSource": MediaSource,
-                              "ChainEventType": types.SimpleNamespace(SubscribeCompletionCheck="check")},
+        "app.schemas.types": {
+            "MediaType": MediaType,
+            "MediaSource": MediaSource,
+            "ChainEventType": types.SimpleNamespace(
+                SubscribeCompletionCheck="check",
+                ResourceSelection="selection",
+            ),
+            "SystemConfigKey": types.SimpleNamespace(
+                BestVersionFilterRuleGroups="BestVersionFilterRuleGroups",
+                SubscribeFilterRuleGroups="SubscribeFilterRuleGroups",
+            ),
+        },
         "app.sdk.config": {"settings": types.SimpleNamespace(TZ="Asia/Hong_Kong", API_TOKEN="test-token")},
         "app.sdk.logging": {"logger": Mock()},
         "app.sdk.events": {"eventmanager": types.SimpleNamespace(register=lambda _: lambda func: func)},
@@ -94,6 +104,9 @@ def load_plugin(module_name="app.plugins.doubanrankplusoptimized"):
             "MediaInfo": types.SimpleNamespace, "MetaBase": MetaInfo,
             "MetaInfo": MetaInfo, "build_media_key": build_media_key,
             "resolve_media_identity": resolve_media_identity,
+            "TorrentInfo": lambda **kw: types.SimpleNamespace(
+                description="", pri_order=0, size=0, seeders=0, site_name="", labels=[], **kw
+            ),
         },
         "app.sdk.network": {"RequestUtils": Mock},
         "app.sdk.plugin": {"_PluginBase": _PluginBase},
@@ -106,10 +119,13 @@ def load_plugin(module_name="app.plugins.doubanrankplusoptimized"):
         "app.application.subscription.priority": {
             "get_best_version_target_episodes": lambda row: range(row.start_episode, row.total_episode + 1),
             "get_episode_priority": lambda row: dict(row.episode_priority or {}),
-            "prepare_subscribe_progress_fields": lambda row: {
-                "current_priority": min(row.episode_priority.values()),
-                "lack_episode": sum(not priority for priority in row.episode_priority.values()),
-            },
+            "prepare_subscribe_progress_fields": lambda row: (
+                (row.type, row.best_version_full, row.note, row.current_priority)
+                and {
+                    "current_priority": min(row.episode_priority.values()),
+                    "lack_episode": sum(not priority for priority in row.episode_priority.values()),
+                }
+            ),
         },
         "app.sdk.utilities": {"DomUtils": Mock},
         "app.chain.subscribe": {"SubscribeChain": Mock},
@@ -911,7 +927,7 @@ class HistoryPageTests(unittest.TestCase):
 
 class ContractTests(unittest.TestCase):
     def test_version_api_models_auth_and_clone_paths(self):
-        self.assertEqual(MOD.DoubanRankPlusOptimized.plugin_version, "2.3.2")
+        self.assertEqual(MOD.DoubanRankPlusOptimized.plugin_version, "2.4.0")
         f = fixture()
         apis = {api["path"]: api for api in f.plugin.get_api()}
         self.assertEqual(apis["/delete_history"]["auth"], "bear")
@@ -954,6 +970,420 @@ class ContractTests(unittest.TestCase):
         self.assertFalse(saved["clear"])
         f.plugin.stop_service()
         self.assertTrue(f.plugin._event.is_set())
+
+
+class GovernanceTests(unittest.TestCase):
+    def setUp(self):
+        self.f = fixture(mtype=MediaType.MOVIE, title="Example", all_seasons=False)
+        self.plugin = self.f.plugin
+        self.plugin._enabled = True
+
+    def test_normalization_fallback_and_library_baseline_seeding_and_skip(self):
+        from tempfile import TemporaryDirectory
+        gov = MOD.governance
+        self.assertEqual(
+            gov.normalize_strm_stem_for_rules("Work.2025.2160p.Ultra HD BluRay.DoVi.H.265.TrueHD 7.1.strm"),
+            "Work.2025.2160p.Ultra HD BluRay.DoVi.x265.TrueHD 7.1",
+        )
+        self.assertEqual(
+            gov.normalize_strm_stem_for_rules("Work_2025_2160p_BluRay_H.265.strm"),
+            "Work_2025_2160p_BluRay_x265",
+        )
+        self.assertEqual(
+            gov.normalize_strm_stem_for_rules("Work.2025.2160p.BluRay.REMUX.H.265.TrueHD.strm"),
+            "Work.2025.2160p.BluRay.REMUX.H.265.TrueHD",
+        )
+
+        # Ranking groups filter strips "前置" (never lets lone "前置过滤" assign 100); returns None if ranking_groups empty.
+        chain = Mock()
+        chain.systemconfig = types.SimpleNamespace(get=lambda *_: ["前置过滤", "外语电影"])
+        chain.filter_torrents.return_value = [types.SimpleNamespace(pri_order=80)]
+        media = copy.copy(self.f.mediachain.recognize_media.return_value)
+        media.release_date = "2025-01-01"
+        self.assertIsNone(gov.score_media_filename(chain, media, "Work.2025.720p.strm", rule_groups=["前置过滤"]))
+        self.assertEqual(gov.score_media_filename(chain, media, "Work.2025.2160p.BluRay.H.265.strm"), 80)
+
+        def probe_score(_groups, torrents, mediainfo=None):
+            for t in torrents:
+                if "WEB-DL" in t.title and "-ADWeb" in t.title:
+                    t.pri_order = 96
+                    return [t]
+                if "BluRay" in t.title and "-CHDBits" in t.title:
+                    t.pri_order = 85
+                    return [t]
+                if "WEB-DL-HHWEB" in t.title:
+                    t.pri_order = 78
+                    return [t]
+            return []
+
+        chain.filter_torrents.side_effect = probe_score
+        self.assertEqual(gov.score_media_filename(chain, media, "Work.2025.2160p.WEB-DL.DoVi.H.265.strm"), 95)
+        self.assertEqual(gov.score_media_filename(chain, media, "Work.2025.2160p.BluRay.H.265.strm"), 84)
+        self.assertEqual(gov.score_media_filename(chain, media, "Work.2025.2160p.H.265.DDP 5.1.strm"), 77)
+        self.assertEqual(gov.score_media_filename(chain, media, "Work.2025.720p.strm"), 1)
+        chain.filter_torrents.side_effect = lambda _g, ts, mediainfo=None: ts
+        self.assertIsNone(gov.score_media_filename(chain, media, "Work.2025.2160p.WEB-DL.strm"))
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work = root / "Movies" / "外语电影" / "Example (2026) {tmdb-123}"
+            work.mkdir(parents=True)
+            (work / "extras").mkdir()
+            (work / "extras" / "Trailer.2160p.BluRay.Remux.strm").write_text("/115/trailer")
+            (work / "Example.2026.2160p.BluRay.H.265.TrueHD.strm").write_text("/115/path")
+            # Build index once and verify it does not descend inside tagged work dirs.
+            index = gov.build_strm_work_index((root,))
+            self.assertEqual(index[(MediaSource.TMDB, "123")], [work])
+            self.plugin._strm_roots = str(root)
+            self.plugin.subscribechain.systemconfig = types.SimpleNamespace(get=lambda *_: ["前置过滤", "外语电影"])
+            self.f.mediachain.media_exists.return_value = types.SimpleNamespace(
+                type=MediaType.MOVIE, server="Emby", itemid="42", seasons=None,
+            )
+            lib = Mock()
+            lib.iteminfo.return_value = types.SimpleNamespace(media_source=MediaSource.TMDB, media_id="123")
+
+            def score_movie(groups, torrents, mediainfo=None):
+                for t in torrents:
+                    if "Trailer" in t.title:
+                        raise AssertionError("extras/ trailer should be ignored")
+                    if "x265" in t.title and "Remux" not in t.title:
+                        t.pri_order = 80
+                        return [t]
+                    if "Remux" in t.title:
+                        t.pri_order = 100
+                        return [t]
+                return []
+
+            self.plugin.subscribechain.filter_torrents.side_effect = score_movie
+            with patch.object(MOD, "MediaServerChain", return_value=lib):
+                status, _ = self.plugin._DoubanRankPlusOptimized__checke_and_add_subscribe(MetaInfo("Example"), media, None, "/movies")
+            self.assertEqual(status, MOD.Status.SUBSCRIPTION_ADDED)
+            self.assertEqual(self.f.rows[None]["current_priority"], 80)
+
+            # Upgrade on disk to tier-1 Remux (100) + released + Emby confirmed -> skips redundant wash sub.
+            self.f.rows.clear()
+            (work / "Example.2026.2160p.BluRay.Remux.H.265.strm").write_text("/115/remux")
+            with patch.object(MOD, "MediaServerChain", return_value=lib):
+                status2, _ = self.plugin._DoubanRankPlusOptimized__checke_and_add_subscribe(MetaInfo("Example"), media, None, "/movies")
+            self.assertEqual(status2, MOD.Status.MEDIA_EXISTS)
+            self.assertEqual(self.plugin.subscribechain.add.call_count, 1)
+
+            # Orphan STRM without Emby confirmation (media_exists=None) does NOT skip with MEDIA_EXISTS.
+            self.f.rows.clear()
+            self.f.mediachain.media_exists.return_value = None
+            status3, _ = self.plugin._DoubanRankPlusOptimized__checke_and_add_subscribe(MetaInfo("Example"), media, None, "/movies")
+            self.assertEqual(status3, MOD.Status.SUBSCRIPTION_ADDED)
+            self.assertIsNone(self.f.rows[None].get("current_priority"))
+
+    def test_tv_partial_baseline_episode_span_and_backfill_safety(self):
+        from tempfile import TemporaryDirectory
+        gov = MOD.governance
+        tv_fix = fixture(mtype=MediaType.TV, title="Show S01", all_seasons=False)
+        plugin = tv_fix.plugin
+        plugin._enabled = True
+        media = copy.copy(tv_fix.mediachain.recognize_media.return_value)
+        media.seasons = {1: [1, 2, 3]}
+        media.season_info = [{"season_number": 1, "episode_count": 3, "air_date": "2026-01-01"}]
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work = root / "TvShows" / "欧美剧" / "Example (2026) {tmdb-123}"
+            season_dir = work / "Season 1"
+            season_dir.mkdir(parents=True)
+            # S01E01-1080p must parse ONLY episode 1, never 1..1080.
+            (season_dir / "Example.S01E01-1080p.WEB-DL.H.265.strm").write_text("/strm1")
+            (season_dir / "Example.S01E02.2160p.WEB-DL.H.265.strm").write_text("/strm2")
+            (work / "Specials").mkdir()
+            (work / "Specials" / "Example.S00E01.2160p.strm").write_text("/special")
+            collected = gov._collect_strm_files(work, MediaType.TV, 1)
+            self.assertEqual(sorted(collected.keys()), [1, 2])
+
+            plugin._strm_roots = str(root)
+            plugin.subscribechain.systemconfig = types.SimpleNamespace(get=lambda *_: ["欧美剧"])
+            plugin.subscribechain.filter_torrents.side_effect = lambda _g, ts, mediainfo=None: [
+                setattr(t, "pri_order", 100 if "2160p" in t.title else 1) or t for t in ts
+            ]
+            tv_fix.mediachain.media_exists.return_value = types.SimpleNamespace(
+                type=MediaType.TV, server="Emby", itemid="42", seasons={1: [1, 2]},
+            )
+            lib = Mock()
+            lib.iteminfo.return_value = types.SimpleNamespace(media_source=MediaSource.TMDB, media_id="123")
+
+            with patch.object(MOD, "MediaServerChain", return_value=lib):
+                status, _ = plugin._DoubanRankPlusOptimized__checke_and_add_subscribe(MetaInfo("Show S01"), media, 1, "/tv")
+            self.assertEqual(status, MOD.Status.SUBSCRIPTION_ADDED)
+            created = tv_fix.rows[1]
+            self.assertEqual(created["episode_priority"], {"1": 1, "2": 100, "3": 0})
+            self.assertEqual(created["note"], [1, 2])
+            self.assertEqual(created["current_priority"], 0)
+            self.assertEqual(created["lack_episode"], 1)
+
+            # Even when E01=100, E02=1 (complete=True, best_score=100, current_priority=1), MUST NOT skip with MEDIA_EXISTS!
+            tv_fix.rows.clear()
+            (season_dir / "Example.S01E03.1080p.WEB-DL.H.265.strm").write_text("/strm3")
+            tv_fix.mediachain.media_exists.return_value = types.SimpleNamespace(
+                type=MediaType.TV, server="Emby", itemid="42", seasons={1: [1, 2, 3]},
+            )
+            with patch.object(MOD, "MediaServerChain", return_value=lib):
+                status_mix, _ = plugin._DoubanRankPlusOptimized__checke_and_add_subscribe(MetaInfo("Show S01"), media, 1, "/tv")
+            self.assertEqual(status_mix, MOD.Status.SUBSCRIPTION_ADDED)
+            self.assertEqual(tv_fix.rows[1]["current_priority"], 1)
+            self.assertEqual(tv_fix.rows[1]["lack_episode"], 0)
+
+            # Active backfill uses full snapshot (prepare_subscribe_progress_fields), never backfills when missing=None.
+            sub = types.SimpleNamespace(
+                id=50, name="Show", year="2026", type=MediaType.TV.value,
+                media_source="themoviedb", media_id="123", username=plugin.plugin_name,
+                date="2026-01-01", last_update=None, season=1, start_episode=1, total_episode=3,
+                episode_group=None, best_version=1, best_version_full=0, state="R",
+                current_priority=0, episode_priority={"1": 0, "2": 0, "3": 0}, note=[], lack_episode=3,
+            )
+            chain = Mock()
+            chain.subscription_repository.get.return_value = sub
+            mutation_ctx = MagicMock()
+            chain.sync_subscription_mutation_scope.return_value = mutation_ctx
+            baseline = {
+                "current_priority": 95,
+                "episode_priority": {"1": 95, "2": 95, "3": 95},
+                "note": [1, 2, 3],
+                "lack_episode": 0,
+            }
+            self.assertFalse(gov.backfill_subscription_baseline(chain, sub, baseline, plugin.plugin_name, missing=None))
+            updated = gov.backfill_subscription_baseline(chain, sub, baseline, plugin.plugin_name, missing={3})
+            self.assertTrue(updated)
+            payload = mutation_ctx.__enter__.return_value.update.call_args.args[1]
+            self.assertEqual(payload["episode_priority"], {"1": 95, "2": 95, "3": 0})
+            self.assertEqual(payload["note"], [1, 2])
+            self.assertEqual(payload["lack_episode"], 1)
+
+            # Post-add sync repairs SubscribeChain.add overwriting lack_episode=0 -> total_episode=3.
+            drift_sub = copy.copy(sub)
+            drift_sub.episode_priority = {"1": 95, "2": 95, "3": 95}
+            drift_sub.note = [1, 2, 3]
+            drift_sub.current_priority = 95
+            drift_sub.lack_episode = 3
+            chain.subscription_repository.get.return_value = drift_sub
+            repaired = gov.backfill_subscription_baseline(
+                chain, drift_sub, baseline, plugin.plugin_name, require_library_verified=False,
+            )
+            self.assertTrue(repaired)
+            self.assertEqual(mutation_ctx.__enter__.return_value.update.call_args.args[1]["lack_episode"], 0)
+
+    def test_dual_pool_smart_routing(self):
+        from tempfile import TemporaryDirectory
+        gov = MOD.governance
+        media = copy.copy(self.f.mediachain.recognize_media.return_value)
+        media.type = MediaType.TV
+        media.seasons = {1: [1, 2], 2: [1, 2]}
+        media.season_info = [
+            {"season_number": 1, "episode_count": 2, "air_date": "2024-01-01"},
+            {"season_number": 2, "episode_count": 2, "air_date": "2026-01-01"},
+        ]
+        chain = Mock()
+        chain.tmdb_info.side_effect = lambda tid, mtype, season=None: (
+            {
+                "id": 123, "status": "Returning Series", "in_production": True,
+                "last_episode_to_air": {"season_number": 2, "episode_number": 1, "air_date": "2026-01-01"},
+                "next_episode_to_air": {"season_number": 2, "episode_number": 2},
+                "seasons": [{"season_number": 1, "episode_count": 2}, {"season_number": 2, "episode_count": 2}],
+            } if season is None else {
+                "season_number": season,
+                "episodes": [
+                    {"episode_number": 1, "air_date": "2024-01-01", "episode_type": "standard"},
+                    {"episode_number": 2, "air_date": "2024-01-02", "episode_type": "finale"},
+                ] if season == 1 else [{"episode_number": 1, "air_date": "2026-01-01"}],
+            }
+        )
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # S01 finished -> main pool even if base_save_path was /updating; S02 ongoing -> updating pool.
+            routed_s1 = gov.resolve_optimal_save_path(
+                "/updating", media, chain, season=1, today=datetime.date(2026, 5, 1),
+                strm_roots=(root,), main_tv_path="/main", updating_tv_path="/updating",
+            )
+            routed_s2 = gov.resolve_optimal_save_path(
+                "/main", media, chain, season=2, today=datetime.date(2026, 5, 1),
+                strm_roots=(root,), main_tv_path="/main", updating_tv_path="/updating",
+            )
+            self.assertEqual(routed_s1, "/main")
+            self.assertEqual(routed_s2, "/updating")
+
+            # Existing STRM in main forces main; unrelated custom path stays untouched.
+            s2_main = root / "TvShows" / "欧美剧" / "Example (2026) {tmdb-123}" / "Season 2"
+            s2_main.mkdir(parents=True)
+            (s2_main / "Example.S02E01.strm").write_text("/strm")
+            routed_existing = gov.resolve_optimal_save_path(
+                "/updating", media, chain, season=2, today=datetime.date(2026, 5, 1),
+                strm_roots=(root,), main_tv_path="/main", updating_tv_path="/updating",
+            )
+            self.assertEqual(routed_existing, "/main")
+            self.assertEqual(
+                gov.resolve_optimal_save_path(
+                    "/custom/unrelated", media, chain, season=1, today=datetime.date(2026, 5, 1),
+                    strm_roots=(root,), main_tv_path="/main", updating_tv_path="/updating",
+                ),
+                "/custom/unrelated",
+            )
+
+    def test_resource_selection_same_group_affinity_guards_priority_and_episodes(self):
+        media = types.SimpleNamespace(type=MediaType.TV, media_source=MediaSource.TMDB, media_id="123")
+        meta_e5 = types.SimpleNamespace(type=MediaType.TV, begin_season=2, episode_list=[5])
+        meta_e6 = types.SimpleNamespace(type=MediaType.TV, begin_season=2, episode_list=[6])
+        ctx_other = types.SimpleNamespace(
+            media_info=media, meta_info=meta_e5,
+            torrent_info=types.SimpleNamespace(title="Example.S02E05.2160p.WEB-DL-ZmWeb", pri_order=95, seeders=10),
+        )
+        ctx_pref = types.SimpleNamespace(
+            media_info=media, meta_info=meta_e5,
+            torrent_info=types.SimpleNamespace(title="Example.S02E05.2160p.WEB-DL-ADWeb", pri_order=95, seeders=10),
+        )
+        ctx_pref_dead = types.SimpleNamespace(
+            media_info=media, meta_info=meta_e5,
+            torrent_info=types.SimpleNamespace(title="Example.S02E05.2160p.WEB-DL-ADWeb", pri_order=95, seeders=0),
+        )
+        ctx_higher = types.SimpleNamespace(
+            media_info=media, meta_info=meta_e5,
+            torrent_info=types.SimpleNamespace(title="Example.S02E05.2160p.Remux-CHD", pri_order=100, seeders=10),
+        )
+        ctx_missing_ep = types.SimpleNamespace(
+            media_info=media, meta_info=meta_e6,
+            torrent_info=types.SimpleNamespace(title="Example.S02E06.2160p.WEB-DL-ZmWeb", pri_order=95, seeders=10),
+        )
+        ctx_pack = types.SimpleNamespace(
+            media_info=media, meta_info=types.SimpleNamespace(type=MediaType.TV, begin_season=2, episode_list=[5, 6]),
+            torrent_info=types.SimpleNamespace(title="Example.S02E05-E06.2160p.WEB-DL-ZmWeb", pri_order=95, seeders=10),
+        )
+        ctx_pref_e6 = types.SimpleNamespace(
+            media_info=media, meta_info=meta_e6,
+            torrent_info=types.SimpleNamespace(title="Example.S02E06.2160p.WEB-DL-ADWeb", pri_order=95, seeders=10),
+        )
+        history_page = types.SimpleNamespace(items=[
+            types.SimpleNamespace(seasons="S02", torrent_name="Example.S02E01.2160p.WEB-DL-ADWeb"),
+            types.SimpleNamespace(seasons="S02", torrent_name="Example.S02E02.2160p.WEB-DL-ADWeb"),
+        ])
+
+        with patch.object(MOD.governance, "list_download_history", return_value=history_page):
+            ev1 = types.SimpleNamespace(event_data=types.SimpleNamespace(
+                contexts=[ctx_other, ctx_pref], updated=False, updated_contexts=None, source="",
+            ))
+            self.plugin.on_resource_selection(ev1)
+            self.assertTrue(ev1.event_data.updated)
+            self.assertEqual(ev1.event_data.updated_contexts, [ctx_pref])
+
+            # Dead preferred torrent (seeders=0) MUST NOT suppress healthy fallback.
+            ev_dead = types.SimpleNamespace(event_data=types.SimpleNamespace(
+                contexts=[ctx_other, ctx_pref_dead], updated=False, updated_contexts=None, source="",
+            ))
+            self.plugin.on_resource_selection(ev_dead)
+            self.assertFalse(ev_dead.event_data.updated)
+
+            # Fragmented single-episode preferred MUST NOT suppress a full multi-episode pack.
+            ev_pack = types.SimpleNamespace(event_data=types.SimpleNamespace(
+                contexts=[ctx_pack, ctx_pref, ctx_pref_e6], updated=False, updated_contexts=None, source="",
+            ))
+            self.plugin.on_resource_selection(ev_pack)
+            self.assertFalse(ev_pack.event_data.updated)
+
+            ev_higher = types.SimpleNamespace(event_data=types.SimpleNamespace(
+                contexts=[ctx_higher, ctx_pref], updated=False, updated_contexts=None, source="",
+            ))
+            self.plugin.on_resource_selection(ev_higher)
+            self.assertFalse(ev_higher.event_data.updated)
+
+            ev_missing = types.SimpleNamespace(event_data=types.SimpleNamespace(
+                contexts=[ctx_pref, ctx_missing_ep], updated=False, updated_contexts=None, source="",
+            ))
+            self.plugin.on_resource_selection(ev_missing)
+            self.assertFalse(ev_missing.event_data.updated)
+
+    def test_config_roundtrip_preserves_new_keys_and_unowned_invariants(self):
+        saved_configs = []
+        p = fixture(mtype=MediaType.MOVIE, title="Example", all_seasons=False).plugin
+        p.update_config = lambda cfg: saved_configs.append(cfg)
+        p.get_data = lambda _k: None
+        p.save_data = lambda *_a: None
+        p.init_plugin({
+            "enabled": True,
+            "onlyonce": True,
+            "seed_library_baseline": False,
+            "smart_pool_routing": False,
+            "same_group_affinity": False,
+            "manage_unowned_wash": False,
+            "strm_roots": "/custom/strm",
+            "main_tv_save_path": "/custom/main",
+            "updating_tv_save_path": "/custom/upd",
+        })
+        p.stop_service()
+        self.assertTrue(saved_configs)
+        persisted = saved_configs[-1]
+        self.assertFalse(persisted["seed_library_baseline"])
+        self.assertFalse(persisted["smart_pool_routing"])
+        self.assertFalse(persisted["same_group_affinity"])
+        self.assertFalse(persisted["manage_unowned_wash"])
+        self.assertEqual(persisted["strm_roots"], "/custom/strm")
+        self.assertEqual(persisted["main_tv_save_path"], "/custom/main")
+        self.assertEqual(persisted["updating_tv_save_path"], "/custom/upd")
+
+        # Unowned invariants: episode_group / start_episode != 1 / non-TMDB TV are excluded.
+        gov = MOD.governance
+        bad_ep_grp = types.SimpleNamespace(
+            username=None, best_version=1, state="R", type=MediaType.TV.value,
+            episode_group="grp1", start_episode=1, season=1, total_episode=10,
+            media_source="themoviedb", media_id="123",
+        )
+        bad_non_tmdb = types.SimpleNamespace(
+            username=None, best_version=1, state="R", type=MediaType.TV.value,
+            episode_group=None, start_episode=1, season=1, total_episode=10,
+            media_source="douban", media_id="456",
+        )
+        self.assertFalse(gov.is_unowned_wash_subscription(bad_ep_grp))
+        self.assertFalse(gov.is_unowned_wash_subscription(bad_non_tmdb))
+
+    def test_unowned_wash_governance_and_clone_and_admin_isolation(self):
+        unowned_wash = types.SimpleNamespace(
+            id=91, name="Unowned", year="2020", type=MediaType.MOVIE.value,
+            media_source="themoviedb", media_id="901", username=None,
+            date="2020-01-01", last_update=None, season=None, start_episode=1,
+            total_episode=1, episode_group=None, best_version=1, best_version_full=0, state="R",
+        )
+        admin_wash = copy.copy(unowned_wash)
+        admin_wash.id = 92
+        admin_wash.username = "admin"
+        unowned_normal = copy.copy(unowned_wash)
+        unowned_normal.id = 93
+        unowned_normal.best_version = 0
+
+        self.assertTrue(self.plugin._owns_subscription(unowned_wash))
+        self.assertFalse(self.plugin._owns_subscription(admin_wash))
+        self.assertFalse(self.plugin._owns_subscription(unowned_normal))
+
+        clone = MOD.DoubanRankPlusOptimized()
+        clone.__class__ = type("DoubanRankPlusOptimized_clone", (MOD.DoubanRankPlusOptimized,), {})
+        clone._enabled = True
+        self.assertFalse(clone._owns_subscription(unowned_wash))
+
+        media_901 = types.SimpleNamespace(
+            title="Unowned", original_title="Unowned", year="2020", type=MediaType.MOVIE,
+            tmdb_id=901, media_source=MediaSource.TMDB, media_id="901", release_date="2020-01-01",
+        )
+        self.plugin.mediachain = Mock()
+        self.plugin.mediachain.recognize_media.return_value = media_901
+        self.plugin.mediachain.media_exists.return_value = None
+        self.plugin.subscribechain = Mock()
+        self.plugin.subscribechain.subscription_repository.get.return_value = unowned_wash
+        del_ctx = MagicMock()
+        del_ctx.__enter__.return_value.execute.return_value = True
+        self.plugin.subscribechain.sync_subscription_delete_scope.return_value = del_ctx
+
+        with patch.object(MOD, "list_subscriptions", side_effect=[
+            types.SimpleNamespace(items=[unowned_wash, admin_wash, unowned_normal], has_next=False),
+            types.SimpleNamespace(items=[], has_next=False),
+        ]), patch.object(MOD, "MediaServerChain", return_value=Mock()):
+            self.plugin.check_wash_deadlines()
+
+        del_ctx.__enter__.return_value.execute.assert_called_once_with(
+            91, types.SimpleNamespace(username="豆瓣榜单订阅Plus优化版", is_superuser=True),
+        )
 
 
 if __name__ == "__main__":

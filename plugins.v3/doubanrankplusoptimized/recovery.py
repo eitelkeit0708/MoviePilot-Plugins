@@ -4,7 +4,7 @@ import re
 from dataclasses import replace
 from datetime import datetime
 
-from app.application.subscription.mutation import SubscriptionActor
+from .governance import mutation_actor
 from app.application.subscription.priority import (
     get_best_version_target_episodes,
     get_episode_priority,
@@ -138,7 +138,7 @@ def recover_failed_downloads(chain, subscribe, media, media_chain, missing):
     if chain.subscription_repository.get(subscribe.id) != subscribe:
         return
     with chain.sync_subscription_mutation_scope() as command:
-        result = command.update(subscribe.id, payload, SubscriptionActor(subscribe.username, False),
+        result = command.update(subscribe.id, payload, mutation_actor(subscribe, "DoubanRankPlusOptimized"),
                                 existing=subscribe, scene="豆瓣订阅恢复失败下载")
     if result:
         logger.info(f"豆瓣订阅 {subscribe.id} 的下载任务已缺失且未整理成功，恢复对应范围的候选搜索")
