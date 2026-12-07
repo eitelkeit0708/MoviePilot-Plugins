@@ -200,3 +200,57 @@ def test_missing_current_title_metadata_is_not_called_unchanged(env, caplog):
         p.recognize(NS(event_data={'title': title}))
     assert 'reason=unchanged_current_title' not in caplog.text
     assert 'reason=accepted' in caplog.text
+
+
+@pytest.mark.parametrize('title,reply', [
+    ('1917.1080p', '{"name":"1917","year":"1917"}'),
+    ('Example.1080p', '{"name":"Example","year":"2024"}'),
+    ('[命运石之门剧场版：负荷领域的既视感] 2013', '{"name":"命运石之门","year":"2013"}'),
+    ('Unidentifiable.1080p', '{"name":"","year":""}'),
+])
+def test_deterministic_rejections_survive_rss_polling_until_rejection_ttl(env, title, reply):
+    p = configured(env, negative_ttl=600)
+    clock = [0.0]
+    p.openai._cache._timer = lambda: clock[0]
+    env.replies.extend([reply, reply])
+    p.recognize(NS(event_data={'title': title}))
+    clock[0] = 1200.0
+    p.recognize(NS(event_data={'title': title}))
+    clock[0] = 21599.0
+    p.recognize(NS(event_data={'title': title}))
+    assert len(env.requests) == 1
+    clock[0] = 21601.0
+    p.recognize(NS(event_data={'title': title}))
+    assert len(env.requests) == 2
+
+
+def test_malformed_response_keeps_short_negative_ttl(env):
+    p = configured(env, negative_ttl=600)
+    clock = [0.0]
+    p.openai._cache._timer = lambda: clock[0]
+    env.replies.extend(['{invalid', '{invalid'])
+    p.recognize(NS(event_data={'title': 'Malformed.Show.2024'}))
+    clock[0] = 599.0
+    p.recognize(NS(event_data={'title': 'Malformed.Show.2024'}))
+    assert len(env.requests) == 1
+    clock[0] = 601.0
+    p.recognize(NS(event_data={'title': 'Malformed.Show.2024'}))
+    assert len(env.requests) == 2
+
+
+def test_rejection_ttl_upgrade_zero_and_explicit_override(env):
+    p_zero = configured(env, negative_ttl=0)
+    assert p_zero.openai._rejection_ttl == 0.0
+
+    p_custom = configured(env, negative_ttl=600, rejection_ttl=1800)
+    assert p_custom.openai._rejection_ttl == 1800.0
+    clock = [0.0]
+    p_custom.openai._cache._timer = lambda: clock[0]
+    env.replies.extend(['{"name":"1917","year":"1917"}', '{"name":"1917","year":"1917"}'])
+    p_custom.recognize(NS(event_data={'title': '1917.1080p'}))
+    clock[0] = 1799.0
+    p_custom.recognize(NS(event_data={'title': '1917.1080p'}))
+    assert len(env.requests) == 1
+    clock[0] = 1801.0
+    p_custom.recognize(NS(event_data={'title': '1917.1080p'}))
+    assert len(env.requests) == 2

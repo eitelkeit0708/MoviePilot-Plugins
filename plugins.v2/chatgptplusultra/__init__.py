@@ -32,7 +32,7 @@ class ChatGPTPlusUltra(_PluginBase):
     plugin_name = 'ChatGPT Plus Ultra'
     plugin_desc = '严格名称提取、原生季集传递、正负缓存与 DeepSeek Flash 支持。'
     plugin_icon = 'Chatgpt_A.png'
-    plugin_version = '1.4.2'
+    plugin_version = '1.4.3'
     plugin_author = 'eitelkeit0708'
     author_url = 'https://github.com/eitelkeit0708'
     plugin_config_prefix = 'chatgptplusultra_'
@@ -70,6 +70,10 @@ class ChatGPTPlusUltra(_PluginBase):
         keys = [key.strip() for key in str(cfg.get('openai_key') or '').split(',') if key.strip()]
         runtime = None
         if enabled and keys and cfg.get('openai_url'):
+            negative_ttl = _number(cfg.get('negative_ttl'), 600, 0, 86400)
+            raw_rejection_ttl = cfg.get('rejection_ttl')
+            rejection_ttl = (None if raw_rejection_ttl in (None, '')
+                             else _number(raw_rejection_ttl, 21600, 0, 86400))
             try:
                 runtime = OpenAi(
                     api_keys=keys, api_url=cfg['openai_url'], model=cfg.get('model') or 'deepseek-flash',
@@ -78,7 +82,8 @@ class ChatGPTPlusUltra(_PluginBase):
                     timeout=_number(cfg.get('timeout'), 20, 1, 120),
                     max_attempts=int(_number(cfg.get('max_attempts'), 2, 1, 5)),
                     positive_ttl=_number(cfg.get('positive_ttl'), 3600, 0, 86400),
-                    negative_ttl=_number(cfg.get('negative_ttl'), 600, 0, 86400),
+                    negative_ttl=negative_ttl,
+                    rejection_ttl=rejection_ttl,
                     cache_size=int(_number(cfg.get('cache_size'), 1000, 1, 10000)),
                     max_concurrency=int(_number(cfg.get('max_concurrency'), 2, 1, 8)),
                     profile=cfg.get('request_profile') if cfg.get('request_profile') in
@@ -277,7 +282,7 @@ class ChatGPTPlusUltra(_PluginBase):
             proxy=False, compatible=False, openai_url='https://api.deepseek.com',
             openai_key='', model='deepseek-flash', customize_prompt=DEFAULT_PROMPT,
             request_profile='auto', timeout=20, max_attempts=2, max_concurrency=2,
-            cache_size=1000, positive_ttl=3600, negative_ttl=600,
+            cache_size=1000, positive_ttl=3600, negative_ttl=600, rejection_ttl=21600,
             clear_cache=False, restore_prompt=False)
         fields = []
         for name, label in [('enabled','启用插件'),('recognize','辅助识别'),('chat_enabled','消息聊天'),
@@ -290,11 +295,12 @@ class ChatGPTPlusUltra(_PluginBase):
                            ('model','模型 ID（DeepSeek 官方：deepseek-flash）'),
                            ('timeout','请求预算/超时（秒）'),('max_attempts','鉴权失败最多尝试密钥数'),
                            ('max_concurrency','同时请求上限'),('cache_size','缓存条数上限'),
-                           ('positive_ttl','有效候选缓存秒数'),('negative_ttl','放弃识别缓存秒数')]:
+                           ('positive_ttl','有效候选缓存秒数'),('negative_ttl','格式异常短缓存秒数'),
+                           ('rejection_ttl','语义拒绝/放弃缓存秒数')]:
             props = {'model':name,'label':label}
             if name == 'openai_key':
                 props['type'] = 'password'
-            elif name in {'timeout','max_attempts','max_concurrency','cache_size','positive_ttl','negative_ttl'}:
+            elif name in {'timeout','max_attempts','max_concurrency','cache_size','positive_ttl','negative_ttl','rejection_ttl'}:
                 props['type'] = 'number'
             fields.append({'component':'VCol','props':{'cols':12,'md':6},'content':[
                 {'component':'VTextField','props':props}]})

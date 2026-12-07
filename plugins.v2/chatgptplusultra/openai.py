@@ -14,7 +14,14 @@ import httpx
 from app.log import logger
 from .cache import TTLCache
 from .diagnostics import safe_text
-from .recognition import SCHEMA_VERSION, PROTOCOL_GUARD, inspect_identity, resolve_prompt, usable_title
+from .recognition import (
+    DETERMINISTIC_NEGATIVE_REASONS,
+    PROTOCOL_GUARD,
+    SCHEMA_VERSION,
+    inspect_identity,
+    resolve_prompt,
+    usable_title,
+)
 
 
 class ProviderError(Exception):
@@ -68,7 +75,7 @@ class OpenAi:
     def __init__(self, api_key=None, api_url=None, proxy=None, model=None,
                  compatible=False, customize_prompt=None, api_keys=None,
                  timeout=20, max_attempts=2, positive_ttl=3600, negative_ttl=600,
-                 cache_size=1000, max_concurrency=2, profile='auto'):
+                 cache_size=1000, max_concurrency=2, profile='auto', rejection_ttl=None):
         self._keys = tuple(dict.fromkeys(k.strip() for k in (api_keys or [api_key or ''])
                                        if isinstance(k, str) and k.strip()))
         self._api_url = normalize_endpoint(api_url, compatible)
@@ -79,6 +86,10 @@ class OpenAi:
         self._attempts = max(1, min(int(max_attempts), len(self._keys) or 1))
         self._positive_ttl = max(0, float(positive_ttl))
         self._negative_ttl = max(0, float(negative_ttl))
+        if rejection_ttl is None:
+            self._rejection_ttl = 0.0 if self._negative_ttl == 0 else max(self._negative_ttl, 21600.0)
+        else:
+            self._rejection_ttl = max(0, float(rejection_ttl))
         self._deepseek = profile == 'deepseek' or (profile == 'auto' and
                            urlsplit(self._api_url).hostname == 'api.deepseek.com')
         self._profile = profile
@@ -295,7 +306,13 @@ class OpenAi:
                 self._reasons[reason] += 1
                 if identity is None:
                     self._abstentions += 1
-            return _Recognition(identity, reason), self._positive_ttl if identity else self._negative_ttl
+            if identity:
+                ttl = self._positive_ttl
+            elif reason in DETERMINISTIC_NEGATIVE_REASONS:
+                ttl = self._rejection_ttl
+            else:
+                ttl = self._negative_ttl
+            return _Recognition(identity, reason), ttl
         try:
             result, source = self._cache.get_or_load_with_source(
                 self._extract_cache_key(filename), load, self._timeout)

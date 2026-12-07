@@ -204,6 +204,13 @@ def _movie_marker_lost(name, title):
     return False
 
 
+DETERMINISTIC_NEGATIVE_REASONS = frozenset({
+    'no_name', 'invalid_name', 'ambiguous_name', 'name_is_metadata',
+    'name_not_in_input', 'movie_marker_lost', 'invalid_year_format',
+    'year_not_in_input', 'year_is_date', 'year_in_name',
+})
+
+
 def inspect_identity(content, title):
     """Return (identity, stable reason code); never return or log unvalidated content."""
     if not isinstance(content, str) or not content.strip():
