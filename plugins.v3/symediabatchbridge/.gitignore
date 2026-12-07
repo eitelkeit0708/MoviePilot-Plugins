@@ -1,0 +1,4 @@
+# V3 federation assets are installed with the Python plugin.
+!dist/
+!dist/assets/
+!dist/assets/*.js

@@ -86,6 +86,11 @@ def remedy(job):
         result.update(title="目标文件存在冲突", steps=["对照本批清单核对暂存或待归档目录中的同名文件。", "先确认冲突文件归属，再处理冲突并重新检查；插件不会自动覆盖。"])
     elif any(word in evidence for word in ("下载任务", "下载器", "下载清单")):
         result.update(title="下载记录需要核对", steps=["检查原下载器任务和文件选择状态，确认 MP 整理记录对应同一批文件。", "若仅剩整理副本，可检查现存文件；仅在范围可核实时接管，不绕过原批次校验。"], inventory=True)
+    elif any(e.get('normal_error') for e in job.get('files', []) if not e.get('uploaded')):
+        errors = [e['normal_error'] for e in job['files'] if e.get('normal_error') and not e.get('uploaded')]
+        result.update(title='普通上传等待恢复', steps=[errors[0]['message'],
+            '保留上传会话及已确认分片，恢复后先核对再续传；临时凭证过期会自动重新获取。',
+            '完成请求结果不明时先复核云端文件，不盲目重新上传；秒传未命中次数保持不变。'])
     elif message.startswith('处理步骤异常：'):
         result.update(title='处理步骤发生异常', steps=[message,
             '具体步骤、异常类型及代码位置已记录在完整记录中；任务会自动重试，HASH、回执及上传等待时间保留。'])

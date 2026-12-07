@@ -574,3 +574,13 @@ class MPHost:
         if source_path(value(uploaded, "path")) != source_path(remote_file):
             raise BridgeError("115 返回的文件路径与批次清单不一致", review=True)
         return {"size": value(uploaded, "size"), "fileid": str(value(uploaded, "fileid") or "")}
+
+    def upload_resumable(self, entry, remote_file, checkpoint):
+        from .normal_upload import upload
+        operations = self._native_operations()
+        if not operations:
+            raise BridgeError("普通上传需要 MP 内置 115 的受控请求接口", review=True)
+        parent = self._upload_parent(remote_file, operations)
+        parent_id = str(value(parent, "fileid") or "")
+        entry['remote_parent_id'] = parent_id
+        return upload(operations, parent_id, entry, remote_file, checkpoint, self.stop)

@@ -40,3 +40,12 @@ rss_copy.log
 # OS
 .DS_Store
 Thumbs.db
+
+# Local connection credentials
+/fnos.txt
+/docs/subscribetter/deployment/runtime.env
+/.worktrees/
+!tests/v3/subscribetter/test_*.py
+!tests/v3/test_*.py
+!tests/v3/symediabatchbridge/test_*.py
+!tests/v3/chatgptplusultra/test_*.py

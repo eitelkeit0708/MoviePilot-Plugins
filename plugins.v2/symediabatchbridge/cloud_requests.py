@@ -2,7 +2,8 @@
 
 Only a private shallow provider copy receives the request override. MP's
 singleton, class, session, token refresh and QPS limiters are never patched.
-Directory traversal and OSS upload remain the host's implementations.
+Directory traversal remains the host's implementation. Resumable OSS transfers
+use this same request boundary for initialization and fresh STS credentials.
 """
 
 from copy import copy

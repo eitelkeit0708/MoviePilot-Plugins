@@ -41,6 +41,9 @@ def state_label(job):
         label = {'planned': '核对字幕范围', 'isolating': '隔离错配字幕'}.get(repair.get('phase'))
         if label:
             return label
+    normal = [e for e in job.get('files', []) if e.get('normal_started_at') and not e.get('uploaded')]
+    if normal and job['state'] in ('uploading', 'waiting_instant'):
+        return '普通上传中' if job['state'] == 'uploading' else '等待普通上传续传'
     return STATES.get(job["state"], job["state"])
 
 
@@ -52,6 +55,23 @@ def hash_status(job):
     percent = min(100, done * 100 / max(total, 1))
     return [text(f"已读取 {size(done)} / {size(total)} · {percent:.1f}% · 更新 {when(progress['at'])}", "p", **{"class": "text-caption"}),
             {"component": "VProgressLinear", "props": {"model-value": percent, "color": "primary", "height": 4}}]
+
+
+def normal_status(entry):
+    session = entry.get('normal_upload')
+    if not session:
+        return []
+    if session.get('receipt', {}).get('method') == 'instant':
+        return [text('已保存秒传完成回执', 'p', **{'class': 'text-caption'})]
+    total, done = entry['size'], session.get('completed_bytes', 0)
+    transferred = max(done, session.get('transferred_bytes', done))
+    percent = min(100, transferred * 100 / max(total, 1))
+    phase = {'prepared': '准备分片', 'uploading': '传输分片', 'completing': '核对完成回执',
+             'unavailable': '核对失效会话', 'complete': '已收到完成回执'}.get(session.get('phase'), '核对上传会话')
+    return [text(f"普通上传 · {phase} · {percent:.1f}%", 'p'),
+            text(f"已确认 {size(done)} / {size(total)} · {len(session.get('parts', []))} 片 · 更新 {when(session.get('progress_at'))}",
+                 'p', **{'class': 'text-caption'}),
+            {'component': 'VProgressLinear', 'props': {'model-value': percent, 'color': 'primary', 'height': 4}}]
 
 
 def render_page(plugin):
@@ -159,11 +179,17 @@ def detail(plugin, job):
     for entry in files[view.files * 20:(view.files + 1) * 20]:
         method = entry.get("receipt", {}).get("method")
         status = {"instant": "秒传完成", "normal": "普通上传完成"}.get(method, "已核对云端文件") if entry.get("uploaded") else "待上传"
+        if entry.get('normal_started_at') and not entry.get('uploaded'):
+            status = ('核对普通上传结果' if entry.get('normal_upload', {}).get('phase') == 'completing'
+                      else '普通上传中' if job['state'] == 'uploading' else '普通上传待续传')
         block = [text(entry.get("relative", "待记录文件"), "h4"), text(f"{status} · {size(entry.get('size', 0))}", "p"),
                  text(f"秒传未命中 {entry.get('instant_misses', 0)}/24 · 接口尝试 {entry.get('instant_requests', 0)} 次", "p", **{"class": "text-caption"}),
                  text("SHA1：" + entry.get("sha1", "尚未计算"), "p", **{"class": "text-caption"})]
         if entry.get("local"):
             block.append(text("本地文件：" + entry["local"], "p", **{"class": "text-caption"}))
+        block.extend(normal_status(entry))
+        if entry.get('normal_error') and not entry.get('uploaded'):
+            block.append(text(entry['normal_error']['message'], 'p', **{'class': 'text-warning'}))
         if not entry.get('uploaded') and not entry.get('instant_requests') and entry.get('first_upload_after'):
             block.append(text('首次可上传：' + when(entry['first_upload_after']), 'p'))
         if not entry.get("uploaded") and entry.get("instant_next_at"):

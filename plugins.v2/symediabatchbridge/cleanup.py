@@ -30,10 +30,10 @@ def cleanup(store, job, config, stop):
             if not entry.get("cleanup_pending") and path.exists():
                 config.relative(str(path))
                 current = file_signature(path)
-                if current[3:] != entry["signature"][3:]:
+                if current[4] != entry["signature"][4]:
                     raise BridgeError("整理副本已被替换，保留本地文件：" + entry["relative"], review=True)
-                # Unlinking a different hardlink can change ctime. Revalidate once;
-                # never require the downloader original to still exist.
+                # A remount can change the device number, and unlinking another
+                # hardlink can change ctime. Revalidate content against the saved SHA1.
                 refresh_signature(entry, stop)
                 store.save(job)
             remove_file(store, job, entry, config, stop)

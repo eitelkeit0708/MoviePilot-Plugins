@@ -230,6 +230,31 @@ def test_cleanup_only_removes_organized_links_retains_seeding_source(batch,modul
     assert not any(Path(p).exists() for p in batch.paths)
 
 
+@pytest.mark.parametrize('same_content', [True, False])
+def test_cleanup_revalidates_sha1_after_device_number_changes(batch, modules, tmp_path, same_content):
+    sources = cleanup_fixture(batch, modules, tmp_path)
+    job = batch.job()
+    entry = job['files'][0]
+    local = Path(entry['local'])
+    entry['signature'][3] += 1  # Simulate an old device number in the persisted batch.
+    if not same_content:
+        contents = local.read_bytes()
+        local.write_bytes(bytes([contents[0] ^ 0xff]) + contents[1:])
+    batch.store.save(job)
+
+    modules.cleanup.cleanup(batch.store, batch.job(), batch.config, batch.stop)
+
+    saved = batch.job()
+    assert all(path.is_file() for path in sources)
+    if same_content:
+        assert saved['cleanup_done'] and not saved['cleanup_error']
+        assert not local.exists()
+        assert saved['files'][0]['content_revalidation']['basis'] == 'sha1'
+    else:
+        assert not saved.get('cleanup_done') and local.is_file()
+        assert '本地文件内容被替换' in saved['cleanup_error']
+
+
 @pytest.mark.parametrize('problem',['changed','copy','not_handed_off','disabled'])
 def test_cleanup_refuses_unsafe_or_unconfirmed_data(batch,modules,tmp_path,problem):
     sources=cleanup_fixture(batch,modules,tmp_path)

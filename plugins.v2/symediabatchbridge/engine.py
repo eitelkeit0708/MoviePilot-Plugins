@@ -138,9 +138,10 @@ class Engine:
                 next_due = min(eligible(e) for e in pending)
                 first_wait = any(e.get('first_upload_after', 0) == next_due > time.time()
                                  and not e.get('instant_requests') for e in pending)
+                normal_wait = any(e.get('normal_started_at') for e in pending)
                 job.update(state="waiting_upload" if first_wait else "waiting_instant", attempts=0,
                            message=f"已完成 {len(job['files']) - len(pending)}/{len(job['files'])} 个文件，" +
-                                   ("等待首次上传" if first_wait else "等待秒传重试"),
+                                   ("等待首次上传" if first_wait else "等待普通上传续传" if normal_wait else "等待秒传重试"),
                            next_check=max(time.time() + self.config.interval * 60,
                                           next_due))
                 self.store.save(job)
@@ -347,7 +348,10 @@ class Engine:
                 return 0, False
             raise BridgeError("云端存在未确认的同名文件，已停止覆盖：" + entry["relative"], review=True)
         if can_upload and time.time() >= max(entry.get("instant_next_at", 0), entry.get('first_upload_after', 0)):
-            if entry.get('normal_requests'):
+            session = entry.get('normal_upload', {})
+            resumable = (session.get('phase') in ('prepared', 'complete') or
+                         session.get('phase') == 'uploading' and session.get('upload_id'))
+            if entry.get('normal_requests') and not resumable:
                 if time.time() < entry.get('normal_recheck_at', 0):
                     return 0, True
                 if not self._normal_retry_ready(job, entry, remote_batch):
@@ -382,7 +386,20 @@ class Engine:
         old = entry.get('normal_missing_observations', {})
         entry['normal_missing_observations'] = {'count': old.get('count', 0) + 1, 'at': now}
         self.store.save(job)
-        return entry['normal_missing_observations']['count'] >= 3
+        confirmed_missing = entry['normal_missing_observations']['count'] >= 3
+        if confirmed_missing and entry.get('normal_upload', {}).get('phase') == 'completing':
+            # Authorize reconciliation of the SAME multipart ID, not a fresh
+            # upload, after a lost completion response has been checked natively.
+            entry['normal_upload'].update(phase='uploading', completion_readback_at=now)
+            self.store.save(job)
+        if confirmed_missing and entry.get('normal_upload', {}).get('phase') == 'unavailable':
+            # The server has explicitly rejected the old multipart ID, and three
+            # separated native listings found no completed file. Only now may a
+            # replacement session be created. Old receipts/budgets stay intact.
+            old = entry.pop('normal_upload')
+            entry['normal_retired_session'] = {'upload_id': old['upload_id'], 'at': now}
+            self.store.save(job)
+        return confirmed_missing
 
     def _upload_entry(self, job, entry, remote_file):
         now = time.time()
@@ -400,18 +417,38 @@ class Engine:
                 return
             job.update(state="uploading", message="秒传等待结束，正在普通上传：" + entry["relative"])
             entry.setdefault("normal_started_at", now)
-            entry["normal_requests"] = entry.get("normal_requests", 0) + 1
+            if entry.get('normal_upload', {}).get('upload_id'):
+                entry['normal_resume_requests'] = entry.get('normal_resume_requests', 0) + 1
+            else:
+                entry["normal_requests"] = entry.get("normal_requests", 0) + 1
             entry['normal_last_requested_at'] = now
-            entry['instant_next_at'] = now + RETRY_SECONDS
+            resume = getattr(self.host, 'upload_resumable', None)
+            entry['instant_next_at'] = now + (60 if callable(resume) else RETRY_SECONDS)
             entry.pop('normal_missing_observations', None)
             entry.pop('normal_recheck_at', None)
             self.store.save(job)
-            receipt = self.host.upload(Path(entry["local"]), remote_file)
+            if callable(resume):
+                if 'preid' not in entry:
+                    from hashlib import sha1
+                    entry['preid'] = (range_sha1(entry['local'], 0, min(entry['size'], 128 * 1024 * 1024) - 1,
+                                               entry['size'], self.stop).lower() if entry['size'] else sha1(b'').hexdigest())
+                    unchanged(entry)
+                    self.store.save(job)
+                try:
+                    receipt = resume(entry, remote_file, lambda: self.store.save(job))
+                except (CloudRequestError, CloudCooldown) as error:
+                    # A failed part resumes the same session; hourly instant-miss
+                    # spacing does not apply to these byte-transfer retries.
+                    entry['instant_next_at'] = max(time.time() + 60, error.next_at)
+                    self.store.save(job)
+                    raise
+            else:
+                receipt = self.host.upload(Path(entry["local"]), remote_file)
             check_stop(self.stop)
             unchanged(entry)
             if not receipt or receipt.get("size") != entry["size"]:
                 raise BridgeError("上传未确认完成：" + entry["relative"])
-            self._uploaded(job, entry, {**receipt, "method": "normal"})
+            self._uploaded(job, entry, {**receipt, "method": receipt.get('method', 'normal')})
             return
 
         # v1.0.0 sealed records have no prefix digest. Add it without resetting
@@ -505,6 +542,7 @@ class Engine:
         entry.pop("instant_error", None)
         entry.pop("instant_error_kind", None)
         entry.pop("instant_error_since", None)
+        entry.pop('normal_error', None)
         job["message"] = f"已上传 {sum(e['uploaded'] for e in job['files'])}/{len(job['files'])}"
         self.store.save(job)
 

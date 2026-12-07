@@ -158,7 +158,7 @@ def scope_repair_panel(job, limit=60):
 
 
 def preview_row(plugin, job, expanded):
-    from .page import hash_status, state_label
+    from .page import hash_status, normal_status, state_label
     help_ = remedy(job)
     poster = notification_media(job, {})[1]
     art = [icon("mdi-movie-outline", size=24)]
@@ -192,6 +192,11 @@ def preview_row(plugin, job, expanded):
     if progress:
         inner.append(txt("当前文件 · " + job["hash_progress"].get("file", ""), "sbb-wrap"))
         inner.append(node(children=progress, **{"class": "sbb-progress"}))
+    for entry in files:
+        if entry.get('normal_upload') and not entry.get('uploaded'):
+            inner.append(txt('当前文件 · ' + entry['relative'], 'sbb-wrap'))
+            inner.append(node(children=normal_status(entry), **{'class': 'sbb-progress'}))
+            break
     errors = [e for e in files if e.get("instant_error_since") and not e.get("uploaded")]
     for entry in errors[:3]:
         inner.append(txt(entry.get("relative", "") + " · " + entry.get("instant_error", ""), "sbb-muted sbb-wrap"))

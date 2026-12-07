@@ -322,9 +322,16 @@ def changes(old, job):
                 misses = entry["instant_misses"]
                 action = "普通上传" if misses >= 24 else "再次秒传"
                 result.append(event("instant_miss", f"秒传未命中 {misses}/24 次；{when(entry.get('instant_next_at'))} {action}", file=name))
-        if entry.get("normal_requests", 0) > before.get("normal_requests", 0):
+        if entry.get("normal_started_at") and not before.get("normal_started_at"):
             result.append(event("normal_start", "秒传 24 次未命中且等待期已结束，开始普通上传", file=name,
                                 notice="转普通上传", scope="normal:" + name))
+        if entry.get('normal_resume_requests', 0) > before.get('normal_resume_requests', 0):
+            result.append(event('normal_resume', '正在核对 OSS 已完成分片，继续普通上传', file=name))
+        session, old_session = entry.get('normal_upload', {}), before.get('normal_upload', {})
+        if (session.get('receipt', {}).get('method') != 'instant'
+                and session.get('completed_bytes', 0) > old_session.get('completed_bytes', 0)):
+            done, total = session['completed_bytes'], entry['size']
+            result.append(event('normal_part', f"普通上传分片已确认 {done / 1024**3:.2f}/{total / 1024**3:.2f} GiB · {done * 100 / max(total, 1):.1f}%", file=name))
         if entry.get("uploaded") and not before.get("uploaded"):
             method = entry.get("receipt", {}).get("method", "recovered")
             text = {"instant": "秒传成功", "normal": "普通上传完成", "recovered": "已核对并恢复云端文件回执"}.get(method, "上传完成")
