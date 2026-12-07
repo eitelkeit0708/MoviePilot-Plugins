@@ -927,7 +927,7 @@ class HistoryPageTests(unittest.TestCase):
 
 class ContractTests(unittest.TestCase):
     def test_version_api_models_auth_and_clone_paths(self):
-        self.assertEqual(MOD.DoubanRankPlusOptimized.plugin_version, "2.4.0")
+        self.assertEqual(MOD.DoubanRankPlusOptimized.plugin_version, "2.4.1")
         f = fixture()
         apis = {api["path"]: api for api in f.plugin.get_api()}
         self.assertEqual(apis["/delete_history"]["auth"], "bear")
@@ -990,8 +990,20 @@ class GovernanceTests(unittest.TestCase):
             "Work_2025_2160p_BluRay_x265",
         )
         self.assertEqual(
-            gov.normalize_strm_stem_for_rules("Work.2025.2160p.BluRay.REMUX.H.265.TrueHD.strm"),
-            "Work.2025.2160p.BluRay.REMUX.H.265.TrueHD",
+            gov.normalize_strm_stem_for_rules("Work.2025.2160p.Ultra HD Blu-ray REMUX.H.265.DTS-HD MA 5.1-Mo Cuishle.strm"),
+            "Work.2025.2160p.Ultra HD Blu-ray REMUX.HDR.H.265.DTS-HD MA 5.1-Mo Cuishle",
+        )
+        self.assertEqual(
+            gov.normalize_strm_stem_for_rules("Work.2025.2160p.Ultra HD BluRay Remux.DoVi.HDR.H.265.strm"),
+            "Work.2025.2160p.Ultra HD BluRay Remux.DoVi.HDR.H.265",
+        )
+        self.assertEqual(
+            gov.normalize_strm_stem_for_rules("Work.2025.2160p.UHD.BluRay.Remux.SDR.H.265.strm"),
+            "Work.2025.2160p.UHD.BluRay.Remux.SDR.H.265",
+        )
+        self.assertEqual(
+            gov.normalize_strm_stem_for_rules("Work.2025.1080p.BluRay.Remux.H.264.strm"),
+            "Work.2025.1080p.BluRay.Remux.H.264",
         )
 
         # Ranking groups filter strips "前置" (never lets lone "前置过滤" assign 100); returns None if ranking_groups empty.

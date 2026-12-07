@@ -53,6 +53,14 @@ _BLURAY_RE = re.compile(
     re.IGNORECASE,
 )
 _REMUX_RE = re.compile(r"(?<![A-Za-z0-9])remux(?![A-Za-z0-9])", re.IGNORECASE)
+_UHD_4K_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:2160p|4k|ultra[\s._-]*hd|uhd)(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+_DYNAMIC_RANGE_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:hdr(?:10\+?|[\s._-]*vivid)?|hlg|dovi|dolby[\s._-]*vision|dv|sdr)(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
 _H265_RE = re.compile(r"(?<![A-Za-z0-9])(?:H\.?265|HEVC)(?![A-Za-z0-9])", re.IGNORECASE)
 _H264_RE = re.compile(r"(?<![A-Za-z0-9])(?:H\.?264|AVC)(?![A-Za-z0-9])", re.IGNORECASE)
 _GROUP_TRAILING_RE = re.compile(r"(?<!WEB)[-@]([A-Za-z0-9][A-Za-z0-9_&+]{1,31})$")
@@ -107,13 +115,15 @@ def is_unowned_wash_subscription(subscribe: Any) -> bool:
 
 
 def normalize_strm_stem_for_rules(filename: str) -> str:
-    """Normalize Symedia BluRay H.265/H.264 labels so MP rules score encodes accurately."""
+    """Normalize Symedia BluRay H.265/H.264 and untagged 4K UHD Remux labels so MP rules score archives accurately."""
     stem = Path(filename).name
     if stem.lower().endswith(".strm"):
         stem = stem[:-5]
     if _BLURAY_RE.search(stem) and not _REMUX_RE.search(stem):
         stem = _H265_RE.sub("x265", stem)
         stem = _H264_RE.sub("x264", stem)
+    elif _REMUX_RE.search(stem) and _UHD_4K_RE.search(stem) and not _DYNAMIC_RANGE_RE.search(stem):
+        stem = _REMUX_RE.sub(r"\g<0>.HDR", stem, count=1)
     return stem
 
 
