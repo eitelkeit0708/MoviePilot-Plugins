@@ -3,13 +3,24 @@
 from pathlib import Path, PurePosixPath
 from copy import copy
 from contextlib import contextmanager
+from datetime import datetime
 import json
+import time
 
 from .domain import Awaiting, BridgeError, child_path, file_signature
 from .instant import native_provider, try_instant
 from .media import history_media
 from .cloud_requests import NativeOperations
 from .ownership import accept, collect_owned, migrate_sealed, capture, SUBTITLES
+from .quality_gate import (
+    BLURAY_RE,
+    GROUP_TRAILING_RE,
+    HD_RES_RE,
+    KNOWN_SOURCE_RE,
+    NON_GROUP_TOKENS,
+    REMUX_RE,
+    normalize_media_stem_for_rules,
+)
 from . import subtitle_scope
 
 
@@ -144,6 +155,8 @@ class MPHost:
         self.cooldown = None
         self.stop = None
         self._instant_checkpoint = None
+        self.strm_roots = None
+        self._rule_cache = None
 
     def bind_cooldown(self, cooldown, stop):
         self.cooldown, self.stop = cooldown, stop
@@ -584,3 +597,171 @@ class MPHost:
         parent_id = str(value(parent, "fileid") or "")
         entry['remote_parent_id'] = parent_id
         return upload(operations, parent_id, entry, remote_file, checkpoint, self.stop)
+
+    @staticmethod
+    def _parse_mp_datetime(text) -> float | None:
+        raw = str(text or "").strip()
+        if not raw:
+            return None
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M:%S.%f"):
+            try:
+                return datetime.strptime(raw, fmt).timestamp()
+            except ValueError:
+                continue
+        try:
+            return datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            return None
+
+    def download_origin_timestamp(self, job) -> float:
+        """Earliest grab/intake timestamp so stale slow-tail duplicates never outrank fresh copies."""
+        candidates = []
+        created = job.get("created") if isinstance(job, dict) else None
+        if isinstance(created, (int, float)) and not isinstance(created, bool) and created > 0:
+            candidates.append(float(created))
+        download_hash = job.get("download_hash") if isinstance(job, dict) else None
+        getter = getattr(self.downloads, "get_by_hash", None)
+        if download_hash and callable(getter):
+            try:
+                row = getter(download_hash)
+            except Exception:
+                row = None
+            if row is not None:
+                parsed = self._parse_mp_datetime(value(row, "date"))
+                if parsed and parsed > 0:
+                    candidates.append(parsed)
+        return min(candidates) if candidates else time.time()
+
+    def _scoring_context(self):
+        now = time.time()
+        cached = self._rule_cache
+        if cached and cached[0] > now:
+            return cached[1], cached[2]
+        from app.application.configuration import get_configured_system_config
+        from app.chain.subscribe import SubscribeChain
+        from app.schemas.types import SystemConfigKey
+
+        subscribe_chain = SubscribeChain()
+        cfg = getattr(subscribe_chain, "systemconfig", None) or get_configured_system_config()
+        key = getattr(SystemConfigKey, "BestVersionFilterRuleGroups", "BestVersionFilterRuleGroups")
+        fallback_key = getattr(SystemConfigKey, "SubscribeFilterRuleGroups", "SubscribeFilterRuleGroups")
+        groups = (cfg.get(key) or cfg.get(fallback_key)) if cfg is not None else None
+        ranking_groups = [str(g) for g in (groups or ()) if g and "前置" not in str(g)]
+        self._rule_cache = (now + 60.0, subscribe_chain, ranking_groups)
+        return subscribe_chain, ranking_groups
+
+    @staticmethod
+    def _build_scoring_media(media_context: dict, mtype, MediaType):
+        from types import SimpleNamespace
+
+        aliases = {
+            "欧美电影": "外语电影",
+            "日韩电影": "外语电影",
+            "韩剧": "日韩剧",
+            "日剧": "日韩剧",
+            "日漫": "日番",
+        }
+        raw_cat = str(media_context.get("category") or "").strip()
+        mapped_cat = aliases.get(raw_cat, raw_cat)
+        cat_id = str(media_context.get("media_category_id") or "").strip()
+        matched = None
+        sel = None
+        effective_cat = mapped_cat or raw_cat
+        classification = None
+        try:
+            from app.application.classification.reference import classification_category_resolver_snapshot
+            from app.schemas.category import ClassificationResult, ClassificationSelection
+
+            resolver = classification_category_resolver_snapshot()
+            policy = resolver._active_policy() if hasattr(resolver, "_active_policy") else None
+            if policy is not None:
+                cats = [c for c in getattr(policy, "categories", ()) if c.media_type == mtype.value]
+                if cat_id:
+                    matched = next((c for c in cats if c.id == cat_id), None)
+                if matched is None and (mapped_cat or raw_cat):
+                    targets = {c for c in (mapped_cat, raw_cat) if c}
+                    matched = next(
+                        (c for c in cats if c.name in targets or (tuple(c.path) and c.path[-1] in targets)),
+                        None,
+                    )
+            if matched is not None:
+                sel = ClassificationSelection(
+                    category_id=matched.id,
+                    category_path=list(matched.path),
+                    source="auto",
+                )
+                classification = ClassificationResult(effective=sel, recommended=sel, state="complete")
+                effective_cat = "/".join(matched.path) or matched.name or effective_cat
+        except Exception:
+            pass
+        cat_tokens = {raw_cat, mapped_cat, effective_cat, getattr(matched, "name", "") or ""}
+        cat_tokens.update(getattr(matched, "path", ()) or ())
+        is_anime = bool(cat_tokens & {"动画电影", "国漫", "日番", "日漫", "欧美漫"})
+        is_chinese = bool(cat_tokens & {"华语电影", "国产剧", "港台剧", "国漫"})
+        info = SimpleNamespace(
+            type=mtype,
+            category=effective_cat,
+            genre_ids=[16] if is_anime else [],
+            original_language="zh" if is_chinese else "",
+        )
+        if classification is not None:
+            info.classification = classification
+        return info
+
+    def score_media_candidate(self, filename: str, media_context: dict) -> int | None:
+        """Score a video/STRM filename using MP V3's native filter rules (fails open)."""
+        try:
+            from app.application.rules import RuleHelper
+            from app.schemas.types import MediaType
+            from app.sdk.media import TorrentInfo
+
+            raw_type = str((media_context or {}).get("type") or "").strip().casefold()
+            if raw_type in ("电影", "movie"):
+                mtype = MediaType.MOVIE
+            elif raw_type in ("电视剧", "tv"):
+                mtype = MediaType.TV
+            else:
+                return None
+            subscribe_chain, ranking_groups = self._scoring_context()
+            if not ranking_groups:
+                return None
+            mediainfo = self._build_scoring_media(media_context or {}, mtype, MediaType)
+            applicable = RuleHelper().get_rule_group_by_media(media=mediainfo, group_names=ranking_groups)
+            if isinstance(applicable, list) and not applicable:
+                return None
+            norm_stem = normalize_media_stem_for_rules(filename)
+            candidate = TorrentInfo(title=norm_stem, seeders=100)
+            kept = subscribe_chain.filter_torrents(ranking_groups, [candidate], mediainfo=mediainfo)
+            if kept:
+                prio = getattr(kept[0], "pri_order", None)
+                return int(prio) if isinstance(prio, int) and prio > 0 else None
+
+            trailing_match = GROUP_TRAILING_RE.search(norm_stem)
+            if trailing_match and trailing_match.group(1).upper() not in NON_GROUP_TOKENS:
+                base_stem = norm_stem[: trailing_match.start()].strip()
+            else:
+                base_stem = norm_stem.strip()
+            is_anime = 16 in (getattr(mediainfo, "genre_ids", None) or [])
+            if "WEB" in norm_stem.upper():
+                probe_titles = (f"{base_stem}-ADWeb", f"{base_stem}-HHWEB")
+            elif is_anime:
+                probe_titles = (f"{base_stem}-VCB-Studio", f"{base_stem}-ADWeb", f"{base_stem}-HHWEB")
+            elif BLURAY_RE.search(norm_stem) or REMUX_RE.search(norm_stem):
+                probe_titles = (f"{base_stem}-CHDBits", f"{base_stem}-HHWEB")
+            elif HD_RES_RE.search(norm_stem) and not KNOWN_SOURCE_RE.search(norm_stem):
+                probe_titles = (f"{base_stem}-ADWeb", f"{base_stem}-CHDBits", f"{base_stem}.WEB-DL-HHWEB")
+            else:
+                probe_titles = (f"{base_stem}-ADWeb", f"{base_stem}-CHDBits")
+            best_probe_prio = 0
+            for probe_title in probe_titles:
+                probe_candidate = TorrentInfo(title=probe_title, seeders=100)
+                kept_probe = subscribe_chain.filter_torrents(ranking_groups, [probe_candidate], mediainfo=mediainfo)
+                if kept_probe:
+                    prio = getattr(kept_probe[0], "pri_order", None)
+                    if isinstance(prio, int) and prio > best_probe_prio:
+                        best_probe_prio = prio
+            if best_probe_prio > 1:
+                return best_probe_prio - 1
+            return 1
+        except Exception:
+            return None

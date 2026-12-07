@@ -27,17 +27,32 @@ def remove_file(store, job, entry, config, stop, *, pending_key="cleanup_pending
     root = Path(config.local_root)
     try:
         relative = path.relative_to(root)
-        path.parent.resolve(strict=True).relative_to(root)
-    except (ValueError, OSError):
+    except ValueError:
         raise BridgeError("删除路径或父目录不可用，保留文件", review=True) from None
+    pending = Path(entry[pending_key]) if entry.get(pending_key) else None
     cursor = root
-    for part in relative.parts:
+    for part in relative.parts[:-1]:
         cursor /= part
         if cursor.is_symlink():
             raise BridgeError("删除路径包含符号链接，保留文件", review=True)
+        if cursor.exists():
+            try:
+                cursor.resolve(strict=True).relative_to(root)
+            except (ValueError, OSError):
+                raise BridgeError("删除路径或父目录不可用，保留文件", review=True) from None
     if entry.get("download_source") and Path(entry["download_source"]) == path:
         raise BridgeError("该路径是下载源，不能作为整理副本删除", review=True)
-    pending = Path(entry[pending_key]) if entry.get(pending_key) else None
+    if not pending and not path.is_symlink() and not path.exists():
+        # A persisted intent (or pre-cleaned empty parent dir) allows idempotent completion.
+        entry[done_key] = True
+        store.save(job)
+        return
+    try:
+        path.parent.resolve(strict=True).relative_to(root)
+    except (ValueError, OSError):
+        raise BridgeError("删除路径或父目录不可用，保留文件", review=True) from None
+    if (root / relative).is_symlink():
+        raise BridgeError("删除路径包含符号链接，保留文件", review=True)
     if pending and (pending.parent.parent != path.parent or pending.name != path.name
                     or not pending.parent.name.startswith(".115-helper-clean-")
                     or pending.parent.is_symlink() or pending.is_symlink()):

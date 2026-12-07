@@ -11,21 +11,34 @@ from .localfiles import available, remove_file
 def cleanup_failure(store, job, message):
     job.update(cleanup_error=message, cleanup_next=time.time() + 3600)
     store.save(job)
-    store.record(job, event("cleanup_error", message, level="warning", notice="清理未完成",
+    notice = "" if job.get("state") == "cancelled" else "清理未完成"
+    store.record(job, event("cleanup_error", message, level="warning", notice=notice,
                             scope="issue", next_at=job["cleanup_next"]))
 
 
 def cleanup(store, job, config, stop):
-    if job["state"] != "handed_off" or not job.get("cleanup_local") or job.get("cleanup_done"):
+    superseded_batch = (
+        job["state"] == "cancelled"
+        and job.get("completion_basis") == "superseded_by_library"
+    )
+    if (job["state"] != "handed_off" and not superseded_batch) or not job.get("cleanup_local") or job.get("cleanup_done"):
         return
     parents = set()
     try:
         available(config)
-        for entry in job.get("files", []):
+        seen = set()
+        entries = []
+        for entry in list(job.get("files", [])) + list(job.get("superseded_files", [])):
+            local = entry.get("local")
+            if local and local not in seen:
+                seen.add(local)
+                entries.append(entry)
+        for entry in entries:
             if entry.get("local_removed"):
                 continue
             path = Path(entry["local"])
-            if not entry.get("uploaded"):
+            is_superseded_entry = bool(entry.get("superseded")) or superseded_batch
+            if not is_superseded_entry and not entry.get("uploaded"):
                 raise BridgeError("缺少文件上传回执，保留本地副本", review=True)
             if not entry.get("cleanup_pending") and path.exists():
                 config.relative(str(path))
@@ -34,7 +47,12 @@ def cleanup(store, job, config, stop):
                     raise BridgeError("整理副本已被替换，保留本地文件：" + entry["relative"], review=True)
                 # A remount can change the device number, and unlinking another
                 # hardlink can change ctime. Revalidate content against the saved SHA1.
-                refresh_signature(entry, stop)
+                if entry.get("sha1"):
+                    refresh_signature(entry, stop)
+                else:
+                    if current[0] != entry["signature"][0] or current[1] != entry["signature"][1]:
+                        raise BridgeError("整理副本已被替换，保留本地文件：" + entry["relative"], review=True)
+                    entry["signature"] = current
                 store.save(job)
             remove_file(store, job, entry, config, stop)
             parents.add(path.parent)

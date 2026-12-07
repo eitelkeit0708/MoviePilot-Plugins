@@ -113,7 +113,8 @@ def _install(monkeypatch, greenlet=False):
     spec.loader.exec_module(plugin)
     result = {"plugin": plugin}
     for part in ("domain", "store", "engine", "host", "cd2", "instant", "activity",
-                 "media", "subtitle_scope", "scoperepair", "cloud_requests", "cooldown"):
+                 "media", "subtitle_scope", "scoperepair", "cloud_requests", "cooldown",
+                 "ownership", "cleanup", "quality_gate"):
         result[part] = importlib.import_module(name + "." + part)
     return SimpleNamespace(**result)
 

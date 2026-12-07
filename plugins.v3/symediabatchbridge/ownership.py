@@ -65,6 +65,8 @@ def append_transfer(job, config, candidate):
         return False
     if any(c['local'] == candidate['local'] for c in job['owned_candidates']):
         return False
+    if any(s.get('local') == candidate['local'] for s in job.get('superseded_files', ())):
+        return False
     if _is_subtitle(candidate):
         videos = [c for c in job['owned_candidates'] if not _is_subtitle(c)]
         detail = subtitle_scope.reason(candidate, videos)

@@ -396,6 +396,6 @@ def test_s03_alias_grouping_unified_wins_and_scoperepair_canonical(modules):
 
 
 def test_unchanged_business_modules_are_byte_identical():
-    # Pure business copies retained unchanged; only real V3 differences were edited.
-    for name in ("engine.py", "cd2.py", "activity.py", "page.py"):
+    # Pure business copies retained unchanged; engine.py adds the V3-native quality gate.
+    for name in ("cd2.py", "activity.py", "page.py"):
         assert (V3 / name).read_bytes() == (V2 / name).read_bytes(), name

@@ -172,7 +172,7 @@ def scope_context(job):
 
 def history_media(row):
     result = {}
-    for key in ("title", "type", "year", "seasons", "episodes", "image", "tmdbid"):
+    for key in ("title", "type", "year", "category", "media_category_id", "seasons", "episodes", "image", "tmdbid"):
         value = row.get(key) if isinstance(row, dict) else getattr(row, key, None)
         if isinstance(value, (str, int)) and not isinstance(value, bool) and str(value).strip():
             result[key] = str(value).strip()

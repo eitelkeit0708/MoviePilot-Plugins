@@ -1,6 +1,6 @@
 """One owner per batch; every external side effect follows a durable state write."""
 
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from threading import Event
 from contextlib import nullcontext
 import time
@@ -58,6 +58,12 @@ class Engine:
                     return
                 self._reconcile_move(job)
                 return
+            source = child_path(self.config.cd2_staging, job["id"])
+            if job.get("quarantining_batch"):
+                self._finish_batch_quarantine(job, source)
+                return
+            if any(s.get("quarantine_pending") for s in job.get("superseded_files", ())):
+                self._reconcile_partial_quarantine(job, source)
             if not Path(self.config.local_root).is_dir():
                 raise Awaiting("等待本地整理目录恢复：" + self.config.local_root)
             if job.get('owned_candidates'):
@@ -72,9 +78,13 @@ class Engine:
             if job.get('owned_candidates') and not job.get('scope_repair'):
                 from .scoperepair import repair
                 candidates = repair(job, candidates, self.config, self.host, self.cloud, self.store, self.stop)
+            source = child_path(self.config.cd2_staging, job["id"])
+            candidates = self._enforce_quality_gate_pre_upload(job, candidates, source)
+            if candidates is None:
+                return
             self._remember_original(job, candidates)
             remote_batch = child_path(self.config.staging, job["id"])
-            source = child_path(self.config.cd2_staging, job["id"])
+            work_layout = job.get('handoff_layout') == 'work'
             work_layout = job.get('handoff_layout') == 'work'
             destination, destination_parent = ((None, self.config.inbox) if work_layout else
                                                handoff_destination(job, self.config, self.store))
@@ -176,6 +186,8 @@ class Engine:
                 self.config.relative(entry["local"])
                 unchanged(entry)
             check_stop(self.stop)
+            if not self._enforce_quality_gate_pre_handoff(job, source):
+                return
             if work_layout:
                 from .workhandoff import plan, reconcile
                 self._gate_cloud()
@@ -810,6 +822,215 @@ class Engine:
             return
         stable_observation(job, 'both_missing', self.store)
         raise BridgeError("移动回执缺失，源和待归档目录均已消失；请选择归档后的作品目录核对，不会重复上传", review=True)
+
+    def _finish_batch_quarantine(self, job, source):
+        plan = job.get("quarantining_batch") or {}
+        if self._cloud_call("exists", source):
+            parent = plan["parent"]
+            target = child_path(parent, job["id"])
+            if self._cloud_call("exists", target):
+                parent = child_path(self.config.cd2_staging, f"_防降级已拦截/整批-{int(time.time())}")
+                target = child_path(parent, job["id"])
+                plan["parent"] = parent
+                plan["target"] = target
+                self.store.save(job)
+            self._cloud_call("ensure_directory", parent)
+            if not self._cloud_call("move_directory", source, parent):
+                raise Awaiting("等待 CD2 隔离已被媒体库更优版本取代的暂存目录")
+            if self._cloud_call("exists", source):
+                raise Awaiting("等待 CD2 确认暂存目录隔离完成")
+            job["cloud_quarantine"] = target
+        elif plan.get("target"):
+            job["cloud_quarantine"] = plan["target"]
+        now = time.time()
+        job.pop("quarantining_batch", None)
+        job.pop("hash_progress", None)
+        job.update(
+            state="cancelled",
+            cancelled_at=now,
+            completion_basis="superseded_by_library",
+            superseded_at=plan.get("at") or now,
+            superseded_by=plan.get("details", []),
+            next_check=0,
+            attempts=0,
+            message=plan.get("message", "媒体库已有更优版本，已拦截交付"),
+        )
+        self.store.save(job)
+
+    def _reconcile_partial_quarantine(self, job, source):
+        for entry in job.get("superseded_files", ()):
+            if not entry.get("quarantine_pending"):
+                continue
+            rel = entry["relative"]
+            cloud_file = child_path(source, rel)
+            if self._cloud_call("file_at", cloud_file) is not None:
+                q_file = entry.get("quarantine") or child_path(
+                    child_path(child_path(self.config.cd2_staging, "_防降级已拦截/分集"), job["id"]), rel
+                )
+                if self._cloud_call("file_at", q_file) is not None:
+                    q_file = child_path(
+                        child_path(child_path(self.config.cd2_staging, "_防降级已拦截/分集"), f"{job['id']}-{int(time.time())}"),
+                        rel,
+                    )
+                    entry["quarantine"] = q_file
+                    self.store.save(job)
+                q_parent = str(PurePosixPath(q_file).parent)
+                self._cloud_call("ensure_directory", q_parent)
+                if not self._cloud_call("move_directory", cloud_file, q_parent):
+                    raise Awaiting("等待 CD2 隔离已被媒体库更优版本取代的分集文件：" + rel)
+                if self._cloud_call("file_at", cloud_file) is not None:
+                    raise Awaiting("等待 CD2 确认分集隔离完成：" + rel)
+                entry["quarantine"] = q_file
+            entry.pop("quarantine_pending", None)
+            self.store.save(job)
+
+    @staticmethod
+    def _record_superseded_entries(job, entries):
+        recorded = job.setdefault("superseded_files", [])
+        seen = {row.get("local") for row in recorded if row.get("local")}
+        for entry in entries:
+            local = entry.get("local")
+            if local and local not in seen:
+                seen.add(local)
+                recorded.append(entry)
+
+    @staticmethod
+    def _narrow_manifest(job, excluded_locals, config):
+        job["files"] = [e for e in job.get("files", []) if e.get("local") not in excluded_locals]
+        if job.get("owned_candidates"):
+            job["owned_candidates"] = [c for c in job["owned_candidates"] if c.get("local") not in excluded_locals]
+        if job.get("inventory_files"):
+            job["inventory_files"] = [c for c in job["inventory_files"] if c.get("local") not in excluded_locals]
+        remaining_rel = {e.get("relative") for e in job["files"] if e.get("relative")}
+        if not remaining_rel and job.get("owned_candidates"):
+            remaining_rel = {config.relative(c["local"]) for c in job["owned_candidates"] if c.get("local")}
+        if job.get("media_files") and remaining_rel:
+            job["media_files"] = [m for m in job["media_files"] if m.get("file") in remaining_rel]
+
+    def _begin_full_superseded(self, job, decision, source):
+        now = time.time()
+        by_local = {e["local"]: e for e in job.get("files", []) if e.get("local")}
+        final_files = []
+        for entry in decision["excluded_entries"]:
+            existing = by_local.get(entry["local"])
+            if existing:
+                existing["superseded"] = True
+                if entry.get("superseded_detail"):
+                    existing["superseded_detail"] = entry["superseded_detail"]
+                final_files.append(existing)
+            else:
+                final_files.append(entry)
+        if not final_files:
+            for existing in job.get("files", []):
+                existing["superseded"] = True
+                final_files.append(existing)
+        job["files"] = final_files
+        job.pop("hash_progress", None)
+        touched_cloud = any(
+            e.get("uploaded") or e.get("instant_requests") or e.get("normal_requests")
+            for e in job.get("files", [])
+        )
+        if not touched_cloud:
+            job.update(
+                state="cancelled",
+                cancelled_at=now,
+                completion_basis="superseded_by_library",
+                superseded_at=now,
+                superseded_by=decision["details"],
+                next_check=0,
+                attempts=0,
+                message=decision["message"],
+            )
+            self.store.save(job)
+            return
+        parent = child_path(self.config.cd2_staging, "_防降级已拦截/整批")
+        job["quarantining_batch"] = {
+            "parent": parent,
+            "target": child_path(parent, job["id"]),
+            "details": decision["details"],
+            "message": decision["message"],
+            "at": now,
+        }
+        job.update(
+            state="isolating",
+            message="正在隔离已被媒体库更优版本取代的云端暂存目录",
+            next_check=0,
+            attempts=0,
+        )
+        self.store.save(job)
+        self._finish_batch_quarantine(job, source)
+
+    def _commit_partial_superseded(self, job, decision, source, touched_cloud):
+        q_root = child_path(child_path(self.config.cd2_staging, "_防降级已拦截/分集"), job["id"])
+        for entry in decision["excluded_entries"]:
+            if entry.get("local") in touched_cloud:
+                entry["quarantine_pending"] = True
+                entry["quarantine"] = child_path(q_root, entry["relative"])
+        self._record_superseded_entries(job, decision["excluded_entries"])
+        self._narrow_manifest(job, decision["excluded_locals"], self.config)
+        self.store.save(job)
+        self.store.record(job, event("superseded_partial", decision["partial_message"]))
+        if any(s.get("quarantine_pending") for s in job.get("superseded_files", ())):
+            self._reconcile_partial_quarantine(job, source)
+
+    def _enforce_quality_gate_pre_upload(self, job, candidates, source):
+        from .quality_gate import evaluate_candidates
+
+        touched_cloud = {
+            e["local"] for e in job.get("files", [])
+            if e.get("local") and (e.get("uploaded") or e.get("instant_requests") or e.get("normal_requests"))
+        }
+        decision = evaluate_candidates(job, candidates, self.config, self.host, self.store, defer_locals=touched_cloud)
+        mode = decision.get("mode")
+        if mode == "allow":
+            return candidates
+        if mode == "full":
+            self._begin_full_superseded(job, decision, source)
+            return None
+        self._commit_partial_superseded(job, decision, source, touched_cloud)
+        excluded = decision["excluded_locals"]
+        return [c for c in candidates if c.get("local") not in excluded]
+
+    def _enforce_quality_gate_pre_handoff(self, job, source):
+        from .quality_gate import evaluate_candidates
+
+        media_by_file = {
+            m.get("file"): m for m in job.get("media_files", [])
+            if isinstance(m, dict) and m.get("file")
+        }
+        owned_by_local = {
+            c.get("local"): c for c in job.get("owned_candidates", [])
+            if isinstance(c, dict) and c.get("local")
+        }
+        sealed_candidates = []
+        for entry in job.get("files", []):
+            local = entry.get("local")
+            if not local:
+                continue
+            owned = owned_by_local.get(local, {})
+            media = dict(owned.get("media") or media_by_file.get(entry.get("relative")) or {})
+            sealed_candidates.append({
+                "local": local,
+                "relative": entry.get("relative"),
+                "source": entry.get("download_source") or owned.get("source") or "",
+                "history_id": owned.get("history_id"),
+                "media": media,
+                "accepted_signature": entry.get("signature"),
+            })
+        decision = evaluate_candidates(job, sealed_candidates, self.config, self.host, self.store)
+        mode = decision.get("mode")
+        if mode == "allow":
+            return True
+        if mode == "full":
+            self._begin_full_superseded(job, decision, source)
+            return False
+        touched_cloud = {
+            e["local"] for e in job.get("files", [])
+            if e.get("local") and (e.get("uploaded") or e.get("instant_requests") or e.get("normal_requests"))
+        }
+        self._commit_partial_superseded(job, decision, source, touched_cloud)
+        verify_tree(job["files"], self._cloud_call("tree", source))
+        return True
 
     def _failure(self, job, message, review):
         job["attempts"] = job.get("attempts", 0) + 1

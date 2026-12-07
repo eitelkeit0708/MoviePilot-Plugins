@@ -74,7 +74,7 @@ class Store:
         if isinstance(media, dict):
             yield media
         for key in ("media_files", "files", "inventory_files",
-                    "owned_candidates", "excluded_attachments"):
+                    "owned_candidates", "excluded_attachments", "superseded_files"):
             rows = job.get(key)
             if not isinstance(rows, list):
                 continue
@@ -462,8 +462,19 @@ class Store:
     def cleanup_jobs(self):
         with self.connect() as db:
             return [json.loads(r[0]) for r in db.execute(
-                "SELECT body FROM batches WHERE state='handed_off' AND json_extract(body,'$.cleanup_local')=1 "
-                "AND COALESCE(json_extract(body,'$.cleanup_done'),0)=0 AND COALESCE(json_extract(body,'$.cleanup_next'),0)<=? LIMIT 3", (time.time(),))]
+                "SELECT body FROM batches WHERE "
+                "(state='handed_off' OR (state='cancelled' AND json_extract(body,'$.completion_basis')='superseded_by_library')) "
+                "AND json_extract(body,'$.cleanup_local')=1 "
+                "AND COALESCE(json_extract(body,'$.cleanup_done'),0)=0 "
+                "AND COALESCE(json_extract(body,'$.cleanup_next'),0)<=? LIMIT 3", (time.time(),))]
+
+    @database_operation
+    def recent_handed_off(self, since_ts):
+        with self.connect() as db:
+            return [json.loads(r[0]) for r in db.execute(
+                "SELECT body FROM batches WHERE state='handed_off' "
+                "AND COALESCE(json_extract(body,'$.handed_off_at'), updated) >= ? "
+                "ORDER BY updated DESC LIMIT 50", (float(since_ts),))]
 
     @database_operation
     def notice_counts(self, batch):
