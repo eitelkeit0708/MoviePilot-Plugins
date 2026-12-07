@@ -3,6 +3,7 @@ import math
 import re
 import unicodedata
 import xml.dom.minidom
+from collections import OrderedDict
 from copy import copy, deepcopy
 from threading import Event, Lock
 from urllib.parse import urlencode, urlsplit
@@ -108,7 +109,10 @@ class DoubanRankPlusOptimized(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/eitelkeit0708/MoviePilot-Plugins/main/icons/DouBanRankPlus.png"
     # 插件版本
-    plugin_version = "2.3.1"
+    plugin_version = "2.3.2"
+    legacy_plugin_names = ("豆瓣榜单Plus优化版",)
+    media_cache_ttl = 86400
+    media_cache_maxsize = 1024
     # 插件作者
     plugin_author = "eitelkeit0708 (based on boeto's work)"
     # 作者主页
@@ -171,6 +175,8 @@ class DoubanRankPlusOptimized(_PluginBase):
         self._ranks = []
         self._wash_days = WASH_DAYS.copy()
         self._subscription_days = SUBSCRIPTION_DAYS.copy()
+        self._media_cache = OrderedDict()
+        self._media_cache_lock = Lock()
 
     @property
     def _plugin_id(self):
@@ -184,6 +190,8 @@ class DoubanRankPlusOptimized(_PluginBase):
             self._event.clear()
             self._clearflag = False
             self._clearflag_unrecognized = False
+            with self._media_cache_lock:
+                self._media_cache.clear()
             self.__configure_plugin(config)
 
     @staticmethod
@@ -470,25 +478,66 @@ class DoubanRankPlusOptimized(_PluginBase):
             return self.plugin_name
         return f"{self.plugin_name} ({self._plugin_id})"
 
-    def _check_completion(self, subscribe, media, now):
-        return ready_to_finish(subscribe, media, MediaServerChain(), self.mediachain, now.date())
+    @property
+    def _subscription_owners(self) -> Tuple[str, ...]:
+        names = (self.plugin_name, *self.legacy_plugin_names)
+        if self._plugin_id == "DoubanRankPlusOptimized":
+            return names
+        return tuple(f"{name} ({self._plugin_id})" for name in names)
 
-    def _recognize_subscription(self, subscribe):
+    def _owns_subscription(self, subscribe) -> bool:
+        return bool(subscribe and getattr(subscribe, "username", None) in self._subscription_owners)
+
+    def _check_completion(self, subscribe, media, now):
+        library = MediaServerChain()
+        today = now.date()
+        if ready_to_finish(subscribe, media, library, self.mediachain, today):
+            return True
+        if (subscribe.type == MediaType.MOVIE.value
+                and library_missing(subscribe, media, library, self.mediachain) == set()):
+            _, refreshed = self._recognize_subscription(subscribe, refresh=True)
+            if refreshed is not None:
+                return ready_to_finish(subscribe, refreshed, library, self.mediachain, today)
+        return False
+
+    def _recognize_subscription(self, subscribe, refresh=False):
         mtype = MediaType(subscribe.type)
         meta = MetaInfo(subscribe.name, mtype=mtype)
         meta.year = subscribe.year
         meta.begin_season = subscribe.season
+        source, media_id = resolve_media_identity(
+            media_source=subscribe.media_source, media_id=subscribe.media_id,
+        )
+        cache_key = (
+            (source.value, media_id, mtype.value, subscribe.season, getattr(subscribe, "episode_group", None))
+            if source and media_id else None
+        )
+        now_mono = time.monotonic()
+        if cache_key and not refresh:
+            with self._media_cache_lock:
+                for expired_key in [k for k, (exp, _) in self._media_cache.items() if exp <= now_mono]:
+                    self._media_cache.pop(expired_key, None)
+                cached = self._media_cache.get(cache_key)
+                if cached is not None:
+                    self._media_cache.move_to_end(cache_key)
+                    return meta, cached[1]
         media = self.mediachain.recognize_media(
             meta=meta, mtype=mtype, media_source=subscribe.media_source,
-            media_id=subscribe.media_id, cache=False,
+            media_id=subscribe.media_id, cache=not refresh,
         )
+        if cache_key and media is not None and resolve_media_identity(media=media) == (source, media_id):
+            with self._media_cache_lock:
+                self._media_cache[cache_key] = (now_mono + self.media_cache_ttl, media)
+                self._media_cache.move_to_end(cache_key)
+                while len(self._media_cache) > self.media_cache_maxsize:
+                    self._media_cache.popitem(last=False)
         return meta, media
 
     @eventmanager.register(ChainEventType.SubscribeCompletionCheck)
     def check_subscription_completion(self, event):
         data = event.event_data
         if (not self._enabled or not data or not data.subscribe or data.cancel
-                or data.subscribe.username != self._subscription_owner):
+                or not self._owns_subscription(data.subscribe)):
             return
         data.cancel = True
         data.source = self._plugin_id
@@ -497,7 +546,7 @@ class DoubanRankPlusOptimized(_PluginBase):
             return
         try:
             current = self.subscribechain.subscription_repository.get(data.subscribe.id)
-            if (not current or current.username != self._subscription_owner or current.state not in ("N", "R")
+            if (not current or not self._owns_subscription(current) or current.state not in ("N", "R")
                     or any(getattr(current, field) != getattr(data.subscribe, field) for field in
                            ("date", "type", "media_source", "media_id", "season", "start_episode", "total_episode",
                             "episode_group", "best_version", "best_version_full"))):
@@ -518,7 +567,7 @@ class DoubanRankPlusOptimized(_PluginBase):
             page_number = 1
             subscription_ids = set()
             while not self._event.is_set():
-                page = list_subscriptions({"usernames": (self._subscription_owner,)},
+                page = list_subscriptions({"usernames": self._subscription_owners},
                                           {"page": page_number, "count": 100})
                 subscription_ids.update(row.id for row in page.items)
                 if not page.has_next:
@@ -540,26 +589,36 @@ class DoubanRankPlusOptimized(_PluginBase):
                 key = str(subscription_id)
                 try:
                     subscribe = self.subscribechain.subscription_repository.get(subscription_id)
-                    if (subscribe is None or subscribe.username != self._subscription_owner or not subscribe.best_version
+                    if (subscribe is None or not self._owns_subscription(subscribe)
                             or subscribe.state not in ("N", "R", "P")
                             or subscribe.type not in (MediaType.MOVIE.value, MediaType.TV.value)):
                         continue
+                    is_wash = bool(subscribe.best_version)
                     mode = ("movie_wash_days" if subscribe.type == MediaType.MOVIE.value else
-                            "full_wash_days" if subscribe.best_version_full else "episode_wash_days")
+                            "full_wash_days" if (not is_wash or subscribe.best_version_full) else "episode_wash_days")
                     scope = [subscribe.date, subscribe.media_source, subscribe.media_id, subscribe.type,
                              subscribe.season, subscribe.total_episode, mode]
-                    record = next_anchors.get(key)
+                    record = next_anchors.get(key) if is_wash else next_anchors.pop(key, None)
                     if record and record["scope"][:5] != scope[:5]:
-                        next_anchors.pop(key)
+                        next_anchors.pop(key, None)
                         record = None
-                    natural_completion = self.subscribechain.is_best_version_complete(subscribe)
+                    natural_completion = self.subscribechain.is_best_version_complete(subscribe) if is_wash else True
                     now = datetime.datetime.now()
                     meta, media = self._recognize_subscription(subscribe)
                     library = MediaServerChain()
+                    today = now.date()
                     missing = library_missing(subscribe, media, library, self.mediachain)
-                    if missing != set() or not release_finished(subscribe, media, self.mediachain, now.date()):
+                    finished = missing == set() and release_finished(subscribe, media, self.mediachain, today)
+                    if not finished and missing == set() and subscribe.type == MediaType.MOVIE.value:
+                        meta, refreshed = self._recognize_subscription(subscribe, refresh=True)
+                        if refreshed is not None:
+                            media = refreshed
+                            missing = library_missing(subscribe, media, library, self.mediachain)
+                            finished = missing == set() and release_finished(subscribe, media, self.mediachain, today)
+                    if not finished:
                         days = self._subscription_days[mode.replace("_wash_", "_subscription_")]
-                        if not record and subscribe.date and wash_due(subscribe.date, None, days, now):
+                        last_activity = None if is_wash else subscribe.last_update
+                        if not record and subscribe.date and wash_due(subscribe.date, last_activity, days, now):
                             if self.subscribechain.subscription_repository.get(subscription_id) != subscribe or self._event.is_set():
                                 continue
                             expirations[key] = {
@@ -569,13 +628,23 @@ class DoubanRankPlusOptimized(_PluginBase):
                             self.save_data("subscription_expirations", expirations)
                             with self.subscribechain.sync_subscription_delete_scope() as command:
                                 removed = command.execute(subscription_id,
-                                                          SubscribeDeletionActor(self._subscription_owner, False))
+                                                          SubscribeDeletionActor(subscribe.username, False))
                             if removed:
                                 expirations[key]["status"] = "removed"
                                 self.save_data("subscription_expirations", expirations)
                                 logger.info(f"豆瓣订阅 {subscription_id} 订阅到期，已移除活动订阅")
-                        elif missing != set():
+                        elif missing != set() and is_wash:
                             recover_failed_downloads(self.subscribechain, subscribe, media, self.mediachain, missing)
+                        continue
+                    if not is_wash:
+                        if subscribe.state == "P":
+                            continue
+                        current = self.subscribechain.subscription_repository.get(subscribe.id)
+                        if current != subscribe or self._event.is_set():
+                            continue
+                        self.subscribechain._SubscribeChain__finish_subscribe(current, media, meta)
+                        if self.subscribechain.subscription_repository.get(subscribe.id) is None:
+                            logger.info(f"豆瓣订阅 {subscribe.id} 已确认完结并完整入库，完成历史普通订阅")
                         continue
                     record = anchors.get(key)
                     if not record or record["scope"] != scope:
@@ -1416,6 +1485,8 @@ class DoubanRankPlusOptimized(_PluginBase):
         停止服务
         """
         self._event.set()
+        with self._media_cache_lock:
+            self._media_cache.clear()
         try:
             if self._scheduler:
                 self._scheduler.remove_all_jobs()

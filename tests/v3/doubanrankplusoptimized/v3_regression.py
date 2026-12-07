@@ -656,6 +656,124 @@ class WashTests(unittest.TestCase):
             self.plugin.check_wash_deadlines()
         self.f.subscribechain._SubscribeChain__finish_subscribe.assert_called_once()
 
+    def test_legacy_owner_wash_and_normal_subscriptions_are_managed(self):
+        legacy_wash = copy.copy(self.tv)
+        legacy_wash.id = 11
+        legacy_wash.username = "豆瓣榜单Plus优化版"
+        legacy_normal_done = copy.copy(self.tv)
+        legacy_normal_done.id = 12
+        legacy_normal_done.username = "豆瓣榜单Plus优化版"
+        legacy_normal_done.best_version = 0
+        legacy_normal_expired = copy.copy(self.tv)
+        legacy_normal_expired.id = 13
+        legacy_normal_expired.username = "豆瓣榜单Plus优化版"
+        legacy_normal_expired.best_version = 0
+        legacy_normal_expired.media_id = "124"
+        legacy_normal_expired.date = "2025-01-01"
+        legacy_normal_expired.last_update = "2025-02-01"
+
+        event = types.SimpleNamespace(event_data=types.SimpleNamespace(
+            subscribe=legacy_wash, mediainfo=self.media, cancel=False, source="", reason="",
+        ))
+        with patch.object(MOD, "MediaServerChain", return_value=self.library):
+            self.f.mediachain.media_exists.return_value = None
+            self.plugin.check_subscription_completion(event)
+            self.assertTrue(event.event_data.cancel)
+            self.f.mediachain.media_exists.return_value = types.SimpleNamespace(
+                type=MediaType.TV, server="Emby", itemid="42", seasons={2: [1, 2]},
+            )
+            event.event_data.cancel = False
+            self.plugin.check_subscription_completion(event)
+            self.assertFalse(event.event_data.cancel)
+
+        self.f.subscribechain.is_best_version_complete.return_value = False
+        rows = {12: legacy_normal_done, 13: legacy_normal_expired}
+        media_124 = copy.copy(self.media)
+        media_124.media_id = "124"
+        media_124.tmdb_id = 124
+        self.f.mediachain.recognize_media.side_effect = (
+            lambda **kw: media_124 if kw.get("media_id") == "124" else self.media
+        )
+        exists_by_id = {
+            "123": types.SimpleNamespace(type=MediaType.TV, server="Emby", itemid="42", seasons={2: [1, 2]}),
+            "124": None,
+        }
+
+        def get_sub(sid):
+            return rows.get(sid)
+
+        def finish_sub(sub, media, meta):
+            rows.pop(sub.id, None)
+
+        self.f.subscribechain.subscription_repository.get.side_effect = get_sub
+        self.f.subscribechain._SubscribeChain__finish_subscribe.side_effect = finish_sub
+        self.f.mediachain.media_exists.side_effect = lambda mediainfo: exists_by_id[getattr(mediainfo, "media_id", "123")]
+
+        context = MagicMock()
+        context.__enter__.return_value.execute.return_value = True
+        self.f.subscribechain.sync_subscription_delete_scope.return_value = context
+        with patch.object(MOD, "list_subscriptions", return_value=types.SimpleNamespace(
+                items=[legacy_normal_done, legacy_normal_expired], has_next=False)) as list_mock, \
+                patch.object(MOD, "MediaServerChain", return_value=self.library):
+            self.plugin.check_wash_deadlines()
+
+        self.assertEqual(
+            list_mock.call_args.args[0],
+            {"usernames": ("豆瓣榜单订阅Plus优化版", "豆瓣榜单Plus优化版")},
+        )
+        self.f.subscribechain._SubscribeChain__finish_subscribe.assert_called_once()
+        self.assertEqual(self.f.subscribechain._SubscribeChain__finish_subscribe.call_args.args[0].id, 12)
+        context.__enter__.return_value.execute.assert_called_once_with(
+            13, types.SimpleNamespace(username="豆瓣榜单Plus优化版", is_superuser=False),
+        )
+        self.assertFalse(self.f.store.get("wash_ready_since"))
+
+        # Clone isolation: primary legacy owner must not be managed by a clone instance.
+        clone = MOD.DoubanRankPlusOptimized()
+        clone.__class__ = type("DoubanRankPlusOptimized_clone", (MOD.DoubanRankPlusOptimized,), {})
+        clone._enabled = True
+        self.assertEqual(
+            clone._subscription_owners,
+            ("豆瓣榜单订阅Plus优化版 (DoubanRankPlusOptimized_clone)", "豆瓣榜单Plus优化版 (DoubanRankPlusOptimized_clone)"),
+        )
+        clone_event = types.SimpleNamespace(event_data=types.SimpleNamespace(
+            subscribe=legacy_wash, mediainfo=self.media, cancel=False, source="", reason="",
+        ))
+        clone.check_subscription_completion(clone_event)
+        self.assertFalse(clone_event.event_data.cancel)
+
+    def test_patrol_recognition_reuses_cache_and_refreshes_library_movie_release_date(self):
+        self.f.subscribechain.is_best_version_complete.return_value = False
+        with patch.object(MOD, "list_subscriptions", return_value=types.SimpleNamespace(
+                items=[self.tv], has_next=False)), patch.object(MOD, "MediaServerChain", return_value=self.library):
+            self.plugin.check_wash_deadlines()
+            self.plugin.check_wash_deadlines()
+        self.assertEqual(self.f.mediachain.recognize_media.call_count, 1)
+        self.assertTrue(self.f.mediachain.recognize_media.call_args.kwargs["cache"])
+
+        movie = copy.copy(self.tv)
+        movie.id = 21
+        movie.type = MediaType.MOVIE.value
+        movie.season = None
+        movie.total_episode = None
+        movie.last_update = "2020-01-01"
+        stale_movie = copy.copy(self.media)
+        stale_movie.type = MediaType.MOVIE
+        stale_movie.release_date = "2099-01-01"
+        fresh_movie = copy.copy(stale_movie)
+        fresh_movie.release_date = "2025-01-01"
+        self.f.mediachain.media_exists.return_value.type = MediaType.MOVIE
+        self.f.mediachain.recognize_media.reset_mock()
+        self.f.mediachain.recognize_media.side_effect = [stale_movie, fresh_movie]
+        self.f.subscribechain.is_best_version_complete.return_value = True
+        self.plugin._media_cache.clear()
+        with patch.object(MOD, "list_subscriptions", return_value=types.SimpleNamespace(
+                items=[movie], has_next=False)), patch.object(MOD, "MediaServerChain", return_value=self.library), \
+                patch.object(self.f.subscribechain.subscription_repository, "get", side_effect=[movie, movie, None]):
+            self.plugin.check_wash_deadlines()
+        self.assertEqual([c.kwargs["cache"] for c in self.f.mediachain.recognize_media.call_args_list], [True, False])
+        self.f.subscribechain._SubscribeChain__finish_subscribe.assert_called_once()
+
 
 class RecoveryTests(unittest.TestCase):
     def setUp(self):
@@ -793,7 +911,7 @@ class HistoryPageTests(unittest.TestCase):
 
 class ContractTests(unittest.TestCase):
     def test_version_api_models_auth_and_clone_paths(self):
-        self.assertEqual(MOD.DoubanRankPlusOptimized.plugin_version, "2.3.1")
+        self.assertEqual(MOD.DoubanRankPlusOptimized.plugin_version, "2.3.2")
         f = fixture()
         apis = {api["path"]: api for api in f.plugin.get_api()}
         self.assertEqual(apis["/delete_history"]["auth"], "bear")
