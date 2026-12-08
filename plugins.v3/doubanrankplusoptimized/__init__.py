@@ -50,7 +50,16 @@ from .governance import (
     resolve_optimal_save_path,
 )
 from .recovery import recover_failed_downloads
-from .wash import SUBSCRIPTION_DAYS, WASH_DAYS, library_missing, ready_to_finish, release_finished, wash_days, wash_due
+from .wash import (
+    SUBSCRIPTION_DAYS,
+    WASH_DAYS,
+    current_local_now,
+    library_missing,
+    ready_to_finish,
+    release_finished,
+    wash_days,
+    wash_due,
+)
 
 
 class Status(Enum):
@@ -120,7 +129,7 @@ class DoubanRankPlusOptimized(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/eitelkeit0708/MoviePilot-Plugins/main/icons/DouBanRankPlus.png"
     # 插件版本
-    plugin_version = "2.4.1"
+    plugin_version = "2.4.2"
     legacy_plugin_names = ("豆瓣榜单Plus优化版",)
     media_cache_ttl = 86400
     media_cache_maxsize = 1024
@@ -650,6 +659,10 @@ class DoubanRankPlusOptimized(_PluginBase):
                 data.updated = True
                 data.updated_contexts = updated
                 data.source = self._plugin_id
+                logger.info(
+                    f"豆瓣同档制作组亲和生效：{getattr(media, 'title', media_id)} S{int(season):02d} "
+                    f"优先制作组 {preferred}（{len(contexts)} -> {len(updated)}）"
+                )
         except Exception as error:
             logger.debug(f"豆瓣同档制作组亲和筛选跳过（{type(error).__name__}）")
 
@@ -675,7 +688,7 @@ class DoubanRankPlusOptimized(_PluginBase):
             media = data.mediainfo
             if not isinstance(media, MediaInfo):
                 _, media = self._recognize_subscription(current)
-            if self._check_completion(current, media, datetime.datetime.now()):
+            if self._check_completion(current, media, current_local_now()):
                 data.cancel = False
         except Exception as error:
             logger.warning(f"订阅 {data.subscribe.id} 的完成核验失败（{type(error).__name__}）")
@@ -754,7 +767,7 @@ class DoubanRankPlusOptimized(_PluginBase):
                     if record and record["scope"][:5] != scope[:5]:
                         next_anchors.pop(key, None)
                         record = None
-                    now = datetime.datetime.now()
+                    now = current_local_now()
                     meta, media = self._recognize_subscription(subscribe)
                     media = self._apply_subscription_classification(media, subscribe)
                     library = MediaServerChain()
@@ -2679,33 +2692,68 @@ class DoubanRankPlusOptimized(_PluginBase):
         ) else {}
         strm_roots = parse_strm_roots(self._strm_roots, allow_default=bool(self._enabled))
         baseline = None
+        verified_missing = None
+        today = current_local_now().date()
         if self._seed_library_baseline and (strm_roots or self._task_work_index is not None):
             inferred_total = episode_total
             if mediainfo.type == MediaType.TV and not inferred_total:
                 inferred_total = self.__season_catalog(mediainfo).get(season, {}).get("episodes")
-            if self.mediachain.media_exists(mediainfo=mediainfo) is not None:
-                baseline = infer_library_baseline(
-                    self.subscribechain,
-                    mediainfo,
-                    season=season,
-                    total_episode=inferred_total,
-                    strm_roots=strm_roots,
-                    rule_groups=self._load_default_filter_groups(mediainfo.type),
-                    work_index=self._task_work_index,
-                )
-            if baseline and baseline.get("complete") and baseline.get("current_priority") == 100:
-                pseudo_sub = SimpleNamespace(
-                    type=mediainfo.type.value,
-                    media_source=media_source.value,
-                    media_id=str(media_id),
-                    season=season,
-                    total_episode=inferred_total,
-                    start_episode=1,
-                    episode_group=None,
-                )
-                if ready_to_finish(pseudo_sub, mediainfo, MediaServerChain(), self.mediachain, datetime.datetime.now().date()):
-                    logger.info(f"{mediainfo.title_year} 媒体库已存在最高优先级完整版本，跳过洗版订阅")
-                    return Status.MEDIA_EXISTS, "媒体库已存在最高优先级版本"
+            pseudo_sub = SimpleNamespace(
+                type=mediainfo.type.value,
+                media_source=media_source.value,
+                media_id=str(media_id),
+                season=season,
+                total_episode=inferred_total,
+                start_episode=1,
+                episode_group=None,
+            )
+            try:
+                library = MediaServerChain()
+                verified_missing = library_missing(pseudo_sub, mediainfo, library, self.mediachain)
+                if verified_missing is not None:
+                    raw_baseline = infer_library_baseline(
+                        self.subscribechain,
+                        mediainfo,
+                        season=season,
+                        total_episode=inferred_total,
+                        strm_roots=strm_roots,
+                        rule_groups=self._load_default_filter_groups(mediainfo.type),
+                        work_index=self._task_work_index,
+                    )
+                    if raw_baseline:
+                        if mediainfo.type == MediaType.MOVIE:
+                            if verified_missing == set():
+                                baseline = raw_baseline
+                        elif raw_baseline.get("episode_priority") is not None:
+                            filtered_ep = {
+                                ep_k: (0 if int(ep_k) in verified_missing else int(val or 0))
+                                for ep_k, val in raw_baseline["episode_priority"].items()
+                            }
+                            filtered_note = sorted(int(ep_k) for ep_k, val in filtered_ep.items() if val > 0)
+                            if filtered_note:
+                                filtered_lack = sum(1 for val in filtered_ep.values() if not val)
+                                baseline = {
+                                    **raw_baseline,
+                                    "complete": filtered_lack == 0,
+                                    "current_priority": min(filtered_ep.values()) if filtered_lack == 0 else 0,
+                                    "episode_priority": filtered_ep,
+                                    "note": filtered_note,
+                                    "lack_episode": filtered_lack,
+                                    "best_score": max(filtered_ep.values()),
+                                }
+            except Exception as error:
+                logger.warning(f"{mediainfo.title_year} 建订前媒体库基线核验失败（{type(error).__name__}），降级继续建订")
+                baseline = None
+                verified_missing = None
+            if (
+                baseline
+                and verified_missing == set()
+                and baseline.get("complete")
+                and baseline.get("current_priority") == 100
+                and release_finished(pseudo_sub, mediainfo, self.mediachain, today)
+            ):
+                logger.info(f"{mediainfo.title_year} 媒体库已存在最高优先级完整版本，跳过洗版订阅")
+                return Status.MEDIA_EXISTS, "媒体库已存在最高优先级版本"
         target_save_path = save_path
         if self._smart_pool_routing and mediainfo.type == MediaType.TV:
             target_save_path = resolve_optimal_save_path(
@@ -2713,7 +2761,7 @@ class DoubanRankPlusOptimized(_PluginBase):
                 mediainfo,
                 self.mediachain,
                 season=season,
-                today=datetime.datetime.now().date(),
+                today=today,
                 strm_roots=strm_roots,
                 main_tv_path=self._main_tv_save_path,
                 updating_tv_path=self._updating_tv_save_path,
@@ -2743,18 +2791,22 @@ class DoubanRankPlusOptimized(_PluginBase):
             **baseline_options,
         )
         if subscribe_id and baseline and message != "订阅已存在":
-            created = None
-            repo = getattr(self.subscribechain, "subscription_repository", None)
-            if repo is not None and hasattr(repo, "get"):
-                created = repo.get(subscribe_id)
-            if created is not None:
-                backfill_subscription_baseline(
-                    self.subscribechain,
-                    created,
-                    baseline,
-                    self._subscription_owner,
-                    require_library_verified=False,
-                )
+            try:
+                created = None
+                repo = getattr(self.subscribechain, "subscription_repository", None)
+                if repo is not None and hasattr(repo, "get"):
+                    created = repo.get(subscribe_id)
+                if created is not None:
+                    backfill_subscription_baseline(
+                        self.subscribechain,
+                        created,
+                        baseline,
+                        self._subscription_owner,
+                        missing=verified_missing,
+                        require_library_verified=True,
+                    )
+            except Exception as error:
+                logger.warning(f"豆瓣订阅 {subscribe_id} 建订后基线同步失败（{type(error).__name__}），等待巡检补齐")
         if not subscribe_id:
             if mediainfo.type == MediaType.TV and (
                 message == "媒体信息中没有季集信息" or message == f"未获取到第 {season} 季的总集数"

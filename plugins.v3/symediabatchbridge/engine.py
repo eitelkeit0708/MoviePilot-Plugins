@@ -85,7 +85,6 @@ class Engine:
             self._remember_original(job, candidates)
             remote_batch = child_path(self.config.staging, job["id"])
             work_layout = job.get('handoff_layout') == 'work'
-            work_layout = job.get('handoff_layout') == 'work'
             destination, destination_parent = ((None, self.config.inbox) if work_layout else
                                                handoff_destination(job, self.config, self.store))
             previous_files = None
@@ -211,14 +210,18 @@ class Engine:
         except Stopped:
             return
         except CloudCooldown as error:
-            pending_isolation = any(item.get("state") != "done"
-                                    for item in job.get("duplicate_isolation", {}).get("items", []))
+            pending_isolation = bool(job.get("quarantining_batch")) or any(
+                item.get("state") != "done"
+                for item in job.get("duplicate_isolation", {}).get("items", [])
+            )
             job.update(state="moving" if job.get("move_requested") else "isolating" if pending_isolation else "waiting",
                        message=str(error), next_check=max(time.time() + self.config.interval * 60, error.next_at))
             self.store.save(job)
         except Awaiting as error:
-            pending_isolation = any(item.get("state") != "done"
-                                    for item in job.get("duplicate_isolation", {}).get("items", []))
+            pending_isolation = bool(job.get("quarantining_batch")) or any(
+                item.get("state") != "done"
+                for item in job.get("duplicate_isolation", {}).get("items", [])
+            )
             job["state"] = "moving" if job.get("move_requested") else "isolating" if pending_isolation else "waiting"
             job["message"] = str(error)
             job["next_check"] = time.time() + self.config.interval * 60
@@ -827,20 +830,26 @@ class Engine:
         plan = job.get("quarantining_batch") or {}
         if self._cloud_call("exists", source):
             parent = plan["parent"]
-            target = child_path(parent, job["id"])
-            if self._cloud_call("exists", target):
+            target = plan.get("target") or child_path(parent, job["id"])
+            if plan.get("move_started"):
+                if self._cloud_call("exists", target):
+                    raise Awaiting("等待 CD2 确认暂存目录隔离完成")
+            elif self._cloud_call("exists", target):
                 parent = child_path(self.config.cd2_staging, f"_防降级已拦截/整批-{int(time.time())}")
                 target = child_path(parent, job["id"])
                 plan["parent"] = parent
                 plan["target"] = target
                 self.store.save(job)
             self._cloud_call("ensure_directory", parent)
+            if not plan.get("move_started"):
+                plan["move_started"] = True
+                self.store.save(job)
             if not self._cloud_call("move_directory", source, parent):
                 raise Awaiting("等待 CD2 隔离已被媒体库更优版本取代的暂存目录")
             if self._cloud_call("exists", source):
                 raise Awaiting("等待 CD2 确认暂存目录隔离完成")
             job["cloud_quarantine"] = target
-        elif plan.get("target"):
+        elif plan.get("target") and self._cloud_call("exists", plan["target"]):
             job["cloud_quarantine"] = plan["target"]
         now = time.time()
         job.pop("quarantining_batch", None)
@@ -881,6 +890,8 @@ class Engine:
                 if self._cloud_call("file_at", cloud_file) is not None:
                     raise Awaiting("等待 CD2 确认分集隔离完成：" + rel)
                 entry["quarantine"] = q_file
+            elif entry.get("quarantine") and self._cloud_call("file_at", entry["quarantine"]) is None:
+                entry.pop("quarantine", None)
             entry.pop("quarantine_pending", None)
             self.store.save(job)
 
@@ -902,8 +913,8 @@ class Engine:
         if job.get("inventory_files"):
             job["inventory_files"] = [c for c in job["inventory_files"] if c.get("local") not in excluded_locals]
         remaining_rel = {e.get("relative") for e in job["files"] if e.get("relative")}
-        if not remaining_rel and job.get("owned_candidates"):
-            remaining_rel = {config.relative(c["local"]) for c in job["owned_candidates"] if c.get("local")}
+        if job.get("owned_candidates"):
+            remaining_rel.update(config.relative(c["local"]) for c in job["owned_candidates"] if c.get("local"))
         if job.get("media_files") and remaining_rel:
             job["media_files"] = [m for m in job["media_files"] if m.get("file") in remaining_rel]
 

@@ -626,3 +626,247 @@ def test_t8_crash_recovery_partial_then_full_and_deferred_subtitle(modules, conf
     modules.cleanup.cleanup(store, done_c, config, Event())
     assert store.get(job_c["id"])["cleanup_done"] is True
     assert store.get(job_c["id"])["cleanup_error"] == ""
+
+
+def test_t9_v211_namespace_isolation_category_propagation_fuse_resilience_and_multiep(modules, config_values, tmp_path, monkeypatch):
+    qg = modules.quality_gate
+    config = modules.domain.Config.parse(config_values)
+    store = modules.store.Store(tmp_path / "data")
+    strm_root = tmp_path / "strm"
+
+    # 9a: WAL mode enabled on V3 Store
+    import sqlite3
+    with sqlite3.connect(store.path) as db:
+        assert db.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+
+    # 9b: Movie vs TV TMDB ID namespace collision (tmdb-1396: Movie vs TV)
+    _write_strm(
+        strm_root / "TvShows/欧美剧/绝命毒师 (2008) {tmdb-1396}/Season 1/绝命毒师.2008.S01E01.2160p.WEB-DL.DV-HHWEB.strm",
+        "/remote/only/115/media/TvShows/bb.mkv",
+        mtime=time.time(),
+    )
+    movie_org = _write_media(
+        Path(config.local_root) / "电影/欧美电影/镜子 (1975) {tmdb-1396}/镜子.1975.1080p.WEB-DL-HHWEB.mkv",
+        b"mirror-movie",
+    )
+    movie_cands = [{
+        "local": str(movie_org),
+        "history_id": 701,
+        "media": {"title": "镜子", "type": "电影", "media_source": "themoviedb", "media_id": "1396"},
+    }]
+    job_m = store.observe(
+        instance="SymediaBatchBridge", download_hash="8" * 40, downloader="qbit",
+        title="镜子", history_id=701, routing=config.routing(), cleanup_local=False,
+        media=movie_cands[0]["media"], handoff_layout="work",
+    )
+    cloud_m = FakeCloud()
+    host_m = FakeHost([strm_root], lambda _j: movie_cands, cloud=cloud_m)
+    done_m = _run_until_settled(modules.engine.Engine(store, config, host_m, cloud_m, Event()), store, job_m["id"])
+    assert done_m["state"] == "handed_off"
+
+    # 9c: Category propagation from matched work_dir when candidate/job/relative lack category
+    _write_strm(
+        strm_root / "TvShows/国产剧/无类剧 (2026) {tmdb-950}/Season 1/无类剧.2026.S01E01.2160p.WEB-DL.DV-HHWEB.strm",
+        "/remote/only/115/media/TvShows/nocat.mkv",
+        mtime=time.time(),
+    )
+    flat_org = _write_media(
+        Path(config.local_root) / "无类剧 (2026) {tmdb-950}/Season 1/无类剧.2026.S01E01.1080p.WEB-DL-HHWEB.mkv",
+        b"lower-ep",
+    )
+    seen_cats = []
+
+    def category_requiring_scorer(filename: str, ctx: dict):
+        seen_cats.append((filename, ctx.get("category")))
+        if not ctx.get("category"):
+            return None
+        return _score_by_tags(filename, ctx)
+
+    nocat_cands = [{
+        "local": str(flat_org),
+        "history_id": 702,
+        "media": {"title": "无类剧", "type": "电视剧", "media_source": "themoviedb", "media_id": "950"},
+    }]
+    job_nc = store.observe(
+        instance="SymediaBatchBridge", download_hash="9" * 40, downloader="qbit",
+        title="无类剧", history_id=702, routing=config.routing(), cleanup_local=False,
+        media=nocat_cands[0]["media"], handoff_layout="work",
+    )
+    host_nc = FakeHost([strm_root], lambda _j: nocat_cands, score_fn=category_requiring_scorer, cloud=FakeCloud())
+    modules.engine.Engine(store, config, host_nc, host_nc.cloud, Event()).process(job_nc)
+    assert store.get(job_nc["id"])["state"] == "cancelled"
+    assert any(cat == "国产剧" and fn == flat_org.name for fn, cat in seen_cats)
+
+    # 9d: strm_target_alive conservatively returns True on empty unmounted dir or FUSE OSError
+    empty_mount = tmp_path / "empty_cloudnas/115/media"
+    empty_mount.mkdir(parents=True)
+    strm_empty = _write_strm(
+        tmp_path / "s_empty.strm",
+        str(empty_mount / "Movies/A/A.mkv"),
+    )
+    assert qg.strm_target_alive(strm_empty) is True
+
+    populated_mount = tmp_path / "live_cloudnas/115/media"
+    (populated_mount / "Movies").mkdir(parents=True)
+    strm_oserr = _write_strm(
+        tmp_path / "s_oserr.strm",
+        str(populated_mount / "Movies/A.mkv"),
+    )
+    real_is_file = Path.is_file
+
+    def flaky_is_file(self):
+        if "live_cloudnas" in str(self):
+            raise OSError("Transport endpoint is not connected")
+        return real_is_file(self)
+
+    monkeypatch.setattr(Path, "is_file", flaky_is_file)
+    assert qg.strm_target_alive(strm_oserr) is True
+    monkeypatch.setattr(Path, "is_file", real_is_file)
+    assert qg.strm_target_alive(strm_oserr) is False
+
+    # 9e: Strict tight multi-episode parsing (including audio channels, decimals, chained hyphens, cross-season)
+    assert qg._extract_season_episodes("老友记.1994.S10E17-18.1080p.WEB-DL-HHWEB.strm") == ([(10, 17), (10, 18)], False)
+    assert qg._extract_season_episodes("Show.S01E12 - 2%.2160p.WEB-DL.strm") == ([(1, 12)], False)
+    assert qg._extract_season_episodes("Show.S03E03 - 4-5-1.2160p.WEB-DL.strm") == ([(3, 3)], False)
+    assert qg._extract_season_episodes("Show.S03E03-4-5-1.2160p.WEB-DL.strm") == ([(3, 3)], False)
+    assert qg._extract_season_episodes("Show.S01E01-5.1.2160p.WEB-DL.strm") == ([(1, 1)], False)
+    assert qg._extract_season_episodes("Show.S01E01-7.1.TrueHD.strm") == ([(1, 1)], False)
+    assert qg._extract_season_episodes("Show.S01E01-60.fps.2160p.strm") == ([(1, 1)], False)
+    assert qg._extract_season_episodes("Show.S01E01-10-bit.2160p.WEB-DL.strm") == ([(1, 1)], False)
+    assert qg._extract_season_episodes("Show.S01E01-2026.2160p.WEB-DL.strm") == ([(1, 1)], False)
+    assert qg._extract_season_episodes("Show.S01E24-S02E01.2160p.WEB-DL.strm") == ([(1, 24), (2, 1)], False)
+    assert qg._extract_season_episodes("Show.S00E01-S01E01.2160p.WEB-DL.strm") == ([(1, 1)], True)
+
+    # 9f: Explicit release group detection + MPHost.score_media_candidate never inflates rejected real groups
+    assert qg.has_explicit_release_group("BadShow.2026.S01E01.2160p.WEB-DL.DV.H.265-GarbageGroup") is True
+    assert qg.has_explicit_release_group("BadShow.2026.S01E01.2160p.WEB-DL-Garbage-HD") is True
+    assert qg.has_explicit_release_group("BadShow.2026.S01E01.2160p.WEB-DL-Bad.Group") is True
+    assert qg.has_explicit_release_group("BadShow.2026.S01E01.2160p.WEB-DL-BadGroup.CHS") is True
+    assert qg.has_explicit_release_group("GoodShow.2026.S01E01.2160p.WEB-DL.DV.H.265.10-bit") is False
+    assert qg.has_explicit_release_group("GoodShow.2026.S01E01.2160p.BluRay.DTS-HD") is False
+    assert qg.has_explicit_release_group("GoodShow.2026.S01E01-E02.2160p.WEB-DL") is False
+    assert qg.has_explicit_release_group("GoodShow.2026.S01E01.2160p.WEB-DL-HDR10+") is False
+    assert qg.has_explicit_release_group("GoodShow.2026.S01E01.2160p.BluRay.DTS-ES") is False
+    assert qg.normalize_media_stem_for_rules("Bad.2026.2160p.WEB-DL-GarbageGroup.mkv.strm") == "Bad.2026.2160p.WEB-DL-GarbageGroup"
+
+    # Bounded strm_root classification & URL / rsplit("/media/") strm_target_alive check
+    tv_trap = tmp_path / "tv" / "root_strm"
+    flat_movie = tv_trap / "纪录片" / "Solo (2025) {tmdb-977}"
+    flat_movie.mkdir(parents=True)
+    (flat_movie / "Solo.2025.2160p.strm").write_text("/remote/only/a.mkv")
+    assert qg._classify_work_dir_media_type(flat_movie, roots=(tv_trap,)) == "电影"
+    strm_url = _write_strm(tmp_path / "s_url.strm", "https://example.invalid/media/a.mkv")
+    assert qg.strm_target_alive(strm_url) is True
+
+    import sys
+    import types
+    from enum import Enum
+
+    class FakeMediaType(Enum):
+        MOVIE = "电影"
+        TV = "电视剧"
+
+    fake_rules_mod = types.ModuleType("app.application.rules")
+    fake_rules_mod.RuleHelper = lambda: types.SimpleNamespace(get_rule_group_by_media=lambda media, group_names: list(group_names))
+    monkeypatch.setitem(sys.modules, "app.application.rules", fake_rules_mod)
+    monkeypatch.setattr(sys.modules["app.schemas.types"], "MediaType", FakeMediaType, raising=False)
+    monkeypatch.setattr(sys.modules["app.sdk.media"], "TorrentInfo", lambda **kw: types.SimpleNamespace(pri_order=0, **kw), raising=False)
+    mp_host = modules.host.MPHost(config, chain=object(), extensions=(".mkv", ".strm"))
+
+    def strict_filter(_groups, torrents, mediainfo=None):
+        for t in torrents:
+            if "-HHWEB" in t.title or "-ADWeb" in t.title:
+                t.pri_order = 94
+                return [t]
+        return []
+
+    fake_sc = types.SimpleNamespace(filter_torrents=strict_filter)
+    monkeypatch.setattr(mp_host, "_scoring_context", lambda: (fake_sc, ["国产剧"]))
+    assert mp_host.score_media_candidate("BadShow.2026.S01E01.2160p.WEB-DL.DV.H.265-GarbageGroup.mkv", {"type": "电视剧", "category": "国产剧"}) == 1
+    assert mp_host.score_media_candidate("GoodShow.2026.S01E01.2160p.WEB-DL.DV.H.265.10-bit.strm", {"type": "电视剧", "category": "国产剧"}) == 93
+
+    # 9g: Timezone-aware parsing of MP naive datetimes under settings.TZ
+    import sys
+    from types import SimpleNamespace
+    old_tz = getattr(sys.modules["app.sdk.config"].settings, "TZ", None)
+    sys.modules["app.sdk.config"].settings.TZ = "Asia/Shanghai"
+    try:
+        ts_naive = modules.host.MPHost._parse_mp_datetime("2026-12-08 20:00:00")
+        ts_aware = modules.host.MPHost._parse_mp_datetime("2026-12-08T12:00:00Z")
+        assert abs(ts_naive - ts_aware) < 1e-3
+    finally:
+        if old_tz is None:
+            delattr(sys.modules["app.sdk.config"].settings, "TZ")
+        else:
+            sys.modules["app.sdk.config"].settings.TZ = old_tz
+
+    # 9h: Engine state-machine fixes (pending_isolation keeps 'isolating'; no phantom cloud_quarantine; _narrow_manifest keeps unhashed media_files)
+    e_a = _write_media(Path(config.local_root) / "电视剧/国产剧/Narrow (2026) {tmdb-960}/Season 1/Narrow.S01E01.mkv", b"a")
+    e_b = _write_media(Path(config.local_root) / "电视剧/国产剧/Narrow (2026) {tmdb-960}/Season 1/Narrow.S01E02.mkv", b"b")
+    e_c = _write_media(Path(config.local_root) / "电视剧/国产剧/Narrow (2026) {tmdb-960}/Season 1/Narrow.S01E03.mkv", b"c")
+    rel_a, rel_b, rel_c = config.relative(str(e_a)), config.relative(str(e_b)), config.relative(str(e_c))
+    narrow_job = {
+        "files": [{"local": str(e_a), "relative": rel_a}, {"local": str(e_b), "relative": rel_b}],
+        "owned_candidates": [{"local": str(e_a)}, {"local": str(e_b)}, {"local": str(e_c)}],
+        "media_files": [{"file": rel_a, "k": 1}, {"file": rel_b, "k": 2}, {"file": rel_c, "k": 3}],
+    }
+    modules.engine.Engine._narrow_manifest(narrow_job, {str(e_a)}, config)
+    assert [m["file"] for m in narrow_job["media_files"]] == [rel_b, rel_c]
+
+    # Full quarantine without existing cloud source must NOT fabricate cloud_quarantine; Awaiting during move keeps state='isolating'
+    class FailMoveCloud(FakeCloud):
+        def move_directory(self, source: str, destination_parent: str) -> bool:
+            return False
+
+    q_job = store.observe(
+        instance="SymediaBatchBridge", download_hash="c" * 40, downloader="qbit",
+        title="Iso", history_id=703, routing=config.routing(), cleanup_local=False,
+        media={"title": "Iso", "type": "电影", "media_source": "themoviedb", "media_id": "961"},
+        handoff_layout="work",
+    )
+    q_cloud = FailMoveCloud()
+    src_batch = f"/115/MP暂存/{q_job['id']}"
+    q_cloud.put_file(src_batch + "/x.mkv", b"x")
+    q_job["files"] = [{"local": str(e_a), "relative": rel_a, "uploaded": True}]
+    q_job["quarantining_batch"] = {"parent": "/115/MP暂存/_防降级已拦截/整批", "target": f"/115/MP暂存/_防降级已拦截/整批/{q_job['id']}", "details": [], "message": "m", "at": time.time()}
+    q_job["state"] = "isolating"
+    store.save(q_job)
+    q_engine = modules.engine.Engine(store, config, FakeHost([strm_root], lambda _j: [], cloud=q_cloud), q_cloud, Event())
+    q_engine.process(q_job)
+    assert store.get(q_job["id"])["state"] == "isolating"
+
+    # When source never existed on cloud and target doesn't exist, finish cancels without setting phantom cloud_quarantine
+    q_job2 = store.observe(
+        instance="SymediaBatchBridge", download_hash="d" * 40, downloader="qbit",
+        title="Ghost", history_id=704, routing=config.routing(), cleanup_local=False,
+        media={"title": "Ghost", "type": "电影", "media_source": "themoviedb", "media_id": "962"},
+        handoff_layout="work",
+    )
+    q_job2["quarantining_batch"] = {"parent": "/115/MP暂存/_防降级已拦截/整批", "target": f"/115/MP暂存/_防降级已拦截/整批/{q_job2['id']}", "details": [], "message": "m", "at": time.time()}
+    q_job2["state"] = "isolating"
+    store.save(q_job2)
+    q_engine2 = modules.engine.Engine(store, config, FakeHost([strm_root], lambda _j: [], cloud=FakeCloud()), FakeCloud(), Event())
+    q_engine2.process(q_job2)
+    saved_q2 = store.get(q_job2["id"])
+    assert saved_q2["state"] == "cancelled"
+    assert "cloud_quarantine" not in saved_q2
+
+    # Partial quarantine clears phantom 'quarantine' path when cloud file never existed
+    p_job = store.observe(
+        instance="SymediaBatchBridge", download_hash="e" * 40, downloader="qbit",
+        title="PartGhost", history_id=705, routing=config.routing(), cleanup_local=False,
+        media={"title": "PartGhost", "type": "电视剧", "media_source": "themoviedb", "media_id": "963"},
+        handoff_layout="work",
+    )
+    p_job["superseded_files"] = [{
+        "local": str(e_a),
+        "relative": rel_a,
+        "quarantine_pending": True,
+        "quarantine": f"/115/MP暂存/_防降级已拦截/分集/{p_job['id']}/{rel_a}",
+    }]
+    store.save(p_job)
+    p_engine = modules.engine.Engine(store, config, FakeHost([strm_root], lambda _j: [], cloud=FakeCloud()), FakeCloud(), Event())
+    p_engine._reconcile_partial_quarantine(p_job, f"/115/MP暂存/{p_job['id']}")
+    saved_p = store.get(p_job["id"])
+    assert "quarantine" not in saved_p["superseded_files"][0]
+    assert "quarantine_pending" not in saved_p["superseded_files"][0]

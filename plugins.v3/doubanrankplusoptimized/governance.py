@@ -25,6 +25,10 @@ from .wash import library_missing, release_finished
 
 DEFAULT_STRM_ROOTS = ("/vol2/1000/strm/115/media",)
 _MAX_EPISODE_SPAN = 200
+_VIDEO_SUFFIXES = (
+    ".strm", ".mkv", ".mp4", ".ts", ".m2ts", ".avi", ".mov", ".wmv",
+    ".iso", ".flv", ".webm", ".rmvb", ".mpg", ".mpeg", ".m4v", ".vob",
+)
 _SKIP_EXTRA_DIRS = {
     "extras",
     "featurettes",
@@ -39,11 +43,29 @@ _SKIP_EXTRA_DIRS = {
     "interviews",
 }
 _SKIP_SAMPLE_RE = re.compile(r"(?<![A-Za-z0-9])(?:sample|trailer)(?![A-Za-z0-9])", re.IGNORECASE)
-_SEASON_EP_BLOCK_RE = re.compile(
-    r"(?<![A-Za-z0-9])S(\d{1,3})((?:E\d{1,4}(?:\s*[-~]\s*(?:S\d{1,3})?E\d{1,4})?)+)(?![A-Za-z0-9])",
+_SEASON_DIR_RE = re.compile(r"^(?:season\s*\d+|specials)$", re.IGNORECASE)
+_FLAT_EP_HINT_RE = re.compile(
+    r"(?:(?<![A-Za-z0-9])(?:EP?\d{1,4}|OVA\d*|SP\d*)(?![A-Za-z0-9])|第\s*\d{1,4}\s*[集话話]|\s-\s*\d{2,3}(?![A-Za-z0-9]))",
     re.IGNORECASE,
 )
-_EPISODE_PAIR_RE = re.compile(r"E(\d{1,4})(?:\s*[-~]\s*(?:S\d{1,3})?E(\d{1,4}))?", re.IGNORECASE)
+_OMITTED_EP_STOP = r"(?![A-Za-z0-9%]|\.\d{1,2}(?![A-Za-z0-9])|[-~]\d|-(?:bit|fps)(?![A-Za-z0-9])|\.(?:bit|fps)(?![A-Za-z0-9]))"
+_SEASON_EP_BLOCK_RE = re.compile(
+    rf"(?<![A-Za-z0-9])S(\d{{1,3}})"
+    rf"((?:E\d{{1,4}}(?:\s*[-~]\s*(?:S\d{{1,3}})?E\d{{1,4}}|[-~]\d{{1,4}}{_OMITTED_EP_STOP})?)+)"
+    rf"(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+_EPISODE_PAIR_RE = re.compile(
+    rf"E(\d{{1,4}})(?:\s*[-~]\s*(?:S(\d{{1,3}}))?E(\d{{1,4}})|[-~](\d{{1,4}}){_OMITTED_EP_STOP})?",
+    re.IGNORECASE,
+)
+_MOVIE_DIR_TOKENS = {
+    "movies", "movie", "电影", "欧美电影", "华语电影", "外语电影", "动画电影", "日韩电影",
+}
+_TV_DIR_TOKENS = {
+    "tvshows", "tvshow", "tv", "updatingshows", "series", "电视剧", "剧集",
+    "国产剧", "欧美剧", "日韩剧", "日剧", "韩剧", "港台剧", "日漫", "国漫", "日番", "欧美漫", "动画剧集", "综艺",
+}
 _IDENTITY_TAG_RE = re.compile(
     r"[\{\[]\s*(?P<source>tmdbid|tmdb|doubanid|douban)\s*[:=\-]\s*(?P<id>\d+)\s*[\}\]]",
     re.IGNORECASE,
@@ -63,13 +85,24 @@ _DYNAMIC_RANGE_RE = re.compile(
 )
 _H265_RE = re.compile(r"(?<![A-Za-z0-9])(?:H\.?265|HEVC)(?![A-Za-z0-9])", re.IGNORECASE)
 _H264_RE = re.compile(r"(?<![A-Za-z0-9])(?:H\.?264|AVC)(?![A-Za-z0-9])", re.IGNORECASE)
-_GROUP_TRAILING_RE = re.compile(r"(?<!WEB)[-@]([A-Za-z0-9][A-Za-z0-9_&+]{1,31})$")
+_GROUP_TRAILING_RE = re.compile(r"(?<!WEB)[-@]([A-Za-z0-9][A-Za-z0-9_&+]{1,31})$", re.IGNORECASE)
+_GROUP_TAIL_COMPOUND_RE = re.compile(
+    r"[-@]([A-Za-z0-9][A-Za-z0-9_&+]{1,31})(?:([-.])([A-Za-z0-9][A-Za-z0-9_&+]{0,31}))?$",
+    re.IGNORECASE,
+)
+_EPISODE_TOKEN_RE = re.compile(r"^(?:S\d{1,3})?E\d{1,4}$", re.IGNORECASE)
 _GROUP_LEADING_BRACKET_RE = re.compile(r"^\s*\[([^\[\]]{2,32})\]")
 _NON_GROUP_TOKENS = {
-    "H264", "H265", "X264", "X265", "HEVC", "AVC", "10BIT", "8BIT",
-    "1080P", "2160P", "720P", "4K", "HDR", "HDR10", "HDR10PLUS", "DOVI", "DV",
-    "ATMOS", "TRUEHD", "DDP", "DDP5", "AAC", "FLAC", "DTS", "MA",
-    "BLURAY", "REMUX", "WEBDL", "WEBRIP", "HQ", "60FPS", "NF", "AMZN", "DSNP",
+    "H264", "H265", "X264", "X265", "HEVC", "AVC", "AV1", "VP9",
+    "10BIT", "8BIT", "12BIT", "BIT",
+    "480P", "576P", "720P", "1080P", "1080I", "2160P", "4K", "UHD",
+    "HDR", "HDR10", "HDR10+", "HDR10PLUS", "PLUS", "DOVI", "DV", "SDR", "HLG", "VIVID",
+    "ATMOS", "TRUEHD", "DDP", "DDP+", "DDP5", "DD", "DD+", "DD5", "AC3", "EAC3",
+    "AAC", "FLAC", "DTS", "MA", "HD", "ES", "HR", "EX", "LPCM", "PCM", "OPUS", "MP3",
+    "BLURAY", "BLU", "REMUX", "WEBDL", "WEBRIP", "WEB", "HDTV", "DVDRIP", "RIP",
+    "HQ", "EDR", "FPS", "24FPS", "25FPS", "30FPS", "50FPS", "60FPS", "120FPS",
+    "NF", "AMZN", "DSNP", "PROPER", "REPACK", "INTERNAL", "EXTENDED", "UNRATED", "IMAX",
+    "SUB", "MULTI", "DUAL", "AUDIO", "2AUDIO", "3AUDIO",
     "CHS", "CHT", "SC", "TC", "MP4", "MKV", "STRM", "DL", "RAY", "264", "265",
 }
 
@@ -119,6 +152,11 @@ def normalize_strm_stem_for_rules(filename: str) -> str:
     stem = Path(filename).name
     if stem.lower().endswith(".strm"):
         stem = stem[:-5]
+    lowered = stem.lower()
+    for suffix in _VIDEO_SUFFIXES:
+        if suffix != ".strm" and lowered.endswith(suffix):
+            stem = stem[:-len(suffix)]
+            break
     if _BLURAY_RE.search(stem) and not _REMUX_RE.search(stem):
         stem = _H265_RE.sub("x265", stem)
         stem = _H264_RE.sub("x264", stem)
@@ -161,6 +199,58 @@ def _is_updating_pool_path(path: Path) -> bool:
     return "updatingshows" in parts
 
 
+def _relative_parent_parts(work_dir: Path, roots: Iterable[Path] = ()) -> Tuple[str, ...]:
+    for root in roots:
+        try:
+            rel = work_dir.relative_to(root)
+            return rel.parts[:-1]
+        except ValueError:
+            continue
+    return work_dir.parts[:-1]
+
+
+def _classify_work_dir_media_type(work_dir: Path, roots: Iterable[Path] = ()) -> Optional[MediaType]:
+    """Classify a `{tmdb-...}` work directory as MOVIE or TV to prevent TMDB namespace collisions."""
+    for part in reversed(_relative_parent_parts(work_dir, roots)):
+        low = part.strip().casefold()
+        if low in _MOVIE_DIR_TOKENS:
+            return MediaType.MOVIE
+        if low in _TV_DIR_TOKENS:
+            return MediaType.TV
+    try:
+        strm_count = 0
+        with os.scandir(work_dir) as entries:
+            for entry in entries:
+                if entry.name.startswith("."):
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    if _SEASON_DIR_RE.fullmatch(entry.name.strip()):
+                        return MediaType.TV
+                elif entry.is_file(follow_symlinks=False) and entry.name.lower().endswith(".strm"):
+                    stem = Path(entry.name).stem
+                    if _SEASON_EP_BLOCK_RE.search(stem) or _FLAT_EP_HINT_RE.search(stem):
+                        return MediaType.TV
+                    try:
+                        if getattr(MetaInfo(stem, mtype=MediaType.TV), "begin_episode", None) is not None:
+                            return MediaType.TV
+                    except Exception:
+                        pass
+                    if not _SKIP_SAMPLE_RE.search(stem):
+                        strm_count += 1
+        if strm_count == 1:
+            return MediaType.MOVIE
+    except OSError:
+        pass
+    return None
+
+
+def _matches_work_dir_media_type(work_dir: Path, mtype: Optional[MediaType], roots: Iterable[Path] = ()) -> bool:
+    if mtype is None:
+        return True
+    detected = _classify_work_dir_media_type(work_dir, roots=roots)
+    return detected is None or detected == mtype
+
+
 def build_strm_work_index(
     strm_roots: Iterable[Path],
     stop_event: Any = None,
@@ -172,6 +262,7 @@ def build_strm_work_index(
             break
         if not root.exists() or not root.is_dir():
             continue
+        root_is_tupei = any(part.casefold() == "tupei" for part in root.parts)
         queue: deque[Tuple[Path, int]] = deque([(root, 0)])
         while queue:
             if stop_event is not None and stop_event.is_set():
@@ -180,12 +271,19 @@ def build_strm_work_index(
             try:
                 with os.scandir(current) as entries:
                     subdirs = sorted(
-                        (Path(entry.path) for entry in entries if entry.is_dir() and not entry.name.startswith(".")),
+                        (
+                            Path(entry.path)
+                            for entry in entries
+                            if entry.is_dir(follow_symlinks=False) and not entry.name.startswith(".")
+                        ),
                         key=lambda p: p.name,
                     )
             except OSError:
                 continue
             for subdir in subdirs:
+                low = subdir.name.casefold()
+                if low.startswith("dedup_backup") or (not root_is_tupei and low == "tupei"):
+                    continue
                 tags = _extract_identity_tags(subdir.name)
                 if tags:
                     for key in tags:
@@ -202,32 +300,43 @@ def locate_library_work_dirs(
     media_source: Optional[MediaSource],
     media_id: Optional[str],
     work_index: Optional[Dict[Tuple[MediaSource, str], List[Path]]] = None,
+    *,
+    mtype: Optional[MediaType] = None,
 ) -> List[Path]:
-    """Find STRM work directories matching the source-aware identity tag."""
+    """Find STRM work directories matching the source-aware identity tag (and optional media type)."""
     if not media_source or not media_id:
         return []
+    roots = tuple(strm_roots)
     key = (media_source, str(media_id))
     if work_index is not None:
-        return list(work_index.get(key, ()))
+        return [d for d in work_index.get(key, ()) if _matches_work_dir_media_type(d, mtype, roots=roots)]
     matched: List[Path] = []
-    for root in strm_roots:
+    for root in roots:
         if not root.exists() or not root.is_dir():
             continue
+        root_is_tupei = any(part.casefold() == "tupei" for part in root.parts)
         queue: deque[Tuple[Path, int]] = deque([(root, 0)])
         while queue:
             current, depth = queue.popleft()
             try:
                 with os.scandir(current) as entries:
                     subdirs = sorted(
-                        (Path(entry.path) for entry in entries if entry.is_dir() and not entry.name.startswith(".")),
+                        (
+                            Path(entry.path)
+                            for entry in entries
+                            if entry.is_dir(follow_symlinks=False) and not entry.name.startswith(".")
+                        ),
                         key=lambda p: p.name,
                     )
             except OSError:
                 continue
             for subdir in subdirs:
+                low = subdir.name.casefold()
+                if low.startswith("dedup_backup") or (not root_is_tupei and low == "tupei"):
+                    continue
                 tags = _extract_identity_tags(subdir.name)
                 if tags:
-                    if key in tags:
+                    if key in tags and _matches_work_dir_media_type(subdir, mtype, roots=(root,)):
                         matched.append(subdir)
                     # Prune search below any tagged work directory.
                     continue
@@ -267,14 +376,30 @@ def _collect_strm_files(work_dir: Path, mtype: MediaType, season: Optional[int])
         matches = list(_SEASON_EP_BLOCK_RE.finditer(path.stem))
         if matches:
             for block in matches:
-                if int(block.group(1)) != target_season:
-                    continue
+                block_season = int(block.group(1))
                 for ep_match in _EPISODE_PAIR_RE.finditer(block.group(2)):
                     first = int(ep_match.group(1))
-                    last = int(ep_match.group(2) or first)
-                    if first <= last <= first + _MAX_EPISODE_SPAN:
-                        for episode in range(first, last + 1):
-                            result.setdefault(episode, []).append(path)
+                    end_season = ep_match.group(2)
+                    explicit_last = ep_match.group(3)
+                    omitted_last = ep_match.group(4)
+                    if explicit_last is not None and end_season is not None and int(end_season) != block_season:
+                        if block_season == target_season:
+                            result.setdefault(first, []).append(path)
+                        if int(end_season) == target_season:
+                            result.setdefault(int(explicit_last), []).append(path)
+                        continue
+                    if block_season != target_season:
+                        continue
+                    if explicit_last is not None:
+                        last = int(explicit_last)
+                        span = range(first, last + 1) if first <= last <= first + _MAX_EPISODE_SPAN else (first,)
+                    elif omitted_last is not None:
+                        last = int(omitted_last)
+                        span = range(first, last + 1) if first < last <= first + _MAX_EPISODE_SPAN else (first,)
+                    else:
+                        span = (first,)
+                    for episode in span:
+                        result.setdefault(episode, []).append(path)
             continue
         meta = MetaInfo(path.stem, mtype=MediaType.TV)
         if meta.begin_season != target_season:
@@ -351,13 +476,46 @@ def _has_applicable_ranking_group(mediainfo: Any, ranking_groups: List[str]) -> 
     return True
 
 
+def _is_non_group_token(token: str) -> bool:
+    upper = str(token or "").strip().upper()
+    return (
+        not upper
+        or upper in _NON_GROUP_TOKENS
+        or upper.isdigit()
+        or bool(_EPISODE_TOKEN_RE.fullmatch(upper))
+    )
+
+
+def _has_explicit_release_group(norm_stem: str) -> bool:
+    """Return True when the filename already carries a real release group tag."""
+    tail_match = _GROUP_TAIL_COMPOUND_RE.search(norm_stem)
+    if tail_match:
+        p1, sep, p2 = tail_match.group(1), tail_match.group(2), tail_match.group(3)
+        if sep is None:
+            if not _is_non_group_token(p1):
+                return True
+        elif sep == "-":
+            if not _is_non_group_token(p1) or not _is_non_group_token(p2):
+                return True
+        else:
+            if not _is_non_group_token(p1):
+                return True
+    try:
+        team = str(getattr(MetaInfo(norm_stem), "resource_team", None) or "").strip()
+        if team and not _is_non_group_token(team):
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def score_media_filename(
     subscribe_chain: Any,
     mediainfo: Any,
     filename: str,
     rule_groups: Optional[List[str]] = None,
 ) -> Optional[int]:
-    """Score a filename using MP V3 ranking rule groups; probe group-less STRMs to pri-1/1."""
+    """Score a filename using MP V3 ranking rule groups; probe only group-less STRMs to pri-1/1."""
     if not subscribe_chain or not hasattr(subscribe_chain, "filter_torrents"):
         return None
     groups = list(rule_groups) if rule_groups is not None else _load_best_version_rule_groups(subscribe_chain)
@@ -372,11 +530,10 @@ def score_media_filename(
         return int(prio) if isinstance(prio, int) and prio > 0 else None
 
     norm_stem = normalize_strm_stem_for_rules(filename)
-    trailing_match = _GROUP_TRAILING_RE.search(norm_stem)
-    if trailing_match and trailing_match.group(1).upper() not in _NON_GROUP_TOKENS:
-        base_stem = norm_stem[: trailing_match.start()].strip()
-    else:
-        base_stem = norm_stem.strip()
+    # Never strip a real rejected release group and substitute an official group.
+    if _has_explicit_release_group(norm_stem):
+        return 1
+    base_stem = norm_stem.strip()
     is_anime = 16 in (getattr(mediainfo, "genre_ids", None) or [])
     _KNOWN_SOURCE_RE = re.compile(
         r"(?<![A-Za-z0-9])(?:WEB|HDTV|BLU-?RAY|BDRIP|BRRIP|REMUX|DVD(?:RIP)?|HDRIP|CAM|TS|TC|SCR|MINIBD)(?![A-Za-z0-9])",
@@ -423,11 +580,11 @@ def infer_library_baseline(
         return None
     if not source or not media_id:
         return None
-    work_dirs = locate_library_work_dirs(roots, source, media_id, work_index=work_index)
-    if not work_dirs:
-        return None
     mtype = getattr(mediainfo, "type", None)
     if mtype not in (MediaType.MOVIE, MediaType.TV):
+        return None
+    work_dirs = locate_library_work_dirs(roots, source, media_id, work_index=work_index, mtype=mtype)
+    if not work_dirs:
         return None
     groups = list(rule_groups) if rule_groups is not None else _load_best_version_rule_groups(subscribe_chain)
     ranking_groups = [group for group in groups if "前置" not in str(group)]
@@ -589,7 +746,8 @@ def resolve_optimal_save_path(
         except Exception:
             pass
     # Only intervene when the subscription target matches one of the managed pools, or base is empty.
-    if base_save_path and base_save_path not in (main_path, updating_path):
+    norm_base = (base_save_path or "").strip().rstrip("/")
+    if norm_base and norm_base not in (main_path.rstrip("/"), updating_path.rstrip("/")):
         return base_save_path
 
     roots = tuple(strm_roots)
@@ -597,7 +755,7 @@ def resolve_optimal_save_path(
     season_in_main = False
     season_in_updating = False
     if (roots or work_index is not None) and source and media_id:
-        for work_dir in locate_library_work_dirs(roots, source, media_id, work_index=work_index):
+        for work_dir in locate_library_work_dirs(roots, source, media_id, work_index=work_index, mtype=MediaType.TV):
             if _collect_strm_files(work_dir, MediaType.TV, season):
                 if _is_updating_pool_path(work_dir):
                     season_in_updating = True

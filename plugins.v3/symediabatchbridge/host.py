@@ -4,6 +4,7 @@ from pathlib import Path, PurePosixPath
 from copy import copy
 from contextlib import contextmanager
 from datetime import datetime
+from zoneinfo import ZoneInfo
 import json
 import time
 
@@ -14,11 +15,10 @@ from .cloud_requests import NativeOperations
 from .ownership import accept, collect_owned, migrate_sealed, capture, SUBTITLES
 from .quality_gate import (
     BLURAY_RE,
-    GROUP_TRAILING_RE,
     HD_RES_RE,
     KNOWN_SOURCE_RE,
-    NON_GROUP_TOKENS,
     REMUX_RE,
+    has_explicit_release_group,
     normalize_media_stem_for_rules,
 )
 from . import subtitle_scope
@@ -599,19 +599,52 @@ class MPHost:
         return upload(operations, parent_id, entry, remote_file, checkpoint, self.stop)
 
     @staticmethod
-    def _parse_mp_datetime(text) -> float | None:
+    def _configured_tzinfo():
+        try:
+            from app.sdk.config import settings
+
+            tz_name = str(getattr(settings, "TZ", None) or "").strip()
+        except Exception:
+            tz_name = ""
+        if not tz_name:
+            return None
+        try:
+            return ZoneInfo(tz_name)
+        except Exception:
+            pass
+        try:
+            import pytz
+
+            return pytz.timezone(tz_name)
+        except Exception:
+            return None
+
+    @classmethod
+    def _parse_mp_datetime(cls, text) -> float | None:
         raw = str(text or "").strip()
         if not raw:
             return None
+        dt = None
         for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M:%S.%f"):
             try:
-                return datetime.strptime(raw, fmt).timestamp()
+                dt = datetime.strptime(raw, fmt)
+                break
             except ValueError:
                 continue
-        try:
-            return datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp()
-        except ValueError:
-            return None
+        if dt is None:
+            iso = raw[:-1] + "+00:00" if raw.endswith(("Z", "z")) else raw
+            try:
+                dt = datetime.fromisoformat(iso)
+            except ValueError:
+                return None
+        if dt.tzinfo is None:
+            tz = cls._configured_tzinfo()
+            if tz is not None:
+                if hasattr(tz, "localize"):
+                    dt = tz.localize(dt)
+                else:
+                    dt = dt.replace(tzinfo=tz)
+        return dt.timestamp()
 
     def download_origin_timestamp(self, job) -> float:
         """Earliest grab/intake timestamp so stale slow-tail duplicates never outrank fresh copies."""
@@ -736,11 +769,9 @@ class MPHost:
                 prio = getattr(kept[0], "pri_order", None)
                 return int(prio) if isinstance(prio, int) and prio > 0 else None
 
-            trailing_match = GROUP_TRAILING_RE.search(norm_stem)
-            if trailing_match and trailing_match.group(1).upper() not in NON_GROUP_TOKENS:
-                base_stem = norm_stem[: trailing_match.start()].strip()
-            else:
-                base_stem = norm_stem.strip()
+            if has_explicit_release_group(norm_stem):
+                return 1
+            base_stem = norm_stem.strip()
             is_anime = 16 in (getattr(mediainfo, "genre_ids", None) or [])
             if "WEB" in norm_stem.upper():
                 probe_titles = (f"{base_stem}-ADWeb", f"{base_stem}-HHWEB")

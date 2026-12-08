@@ -110,7 +110,7 @@ class SymediaBatchBridge(_PluginBase):
     plugin_name = "115秒传助手"
     plugin_desc = "多目录秒传视频与字幕，按小时自动重试，齐套后通过 CD2 整目录交给 Symedia。"
     plugin_icon = "https://raw.githubusercontent.com/eitelkeit0708/MoviePilot-Plugins/main/icons/115InstantUpload.png"
-    plugin_version = "2.1.0"
+    plugin_version = "2.1.1"
     plugin_author = "eitelkeit0708"
     author_url = "https://github.com/eitelkeit0708/MoviePilot-Plugins"
     plugin_config_prefix = "symediabatchbridge_"
@@ -489,13 +489,16 @@ class SymediaBatchBridge(_PluginBase):
                         logger.info(f"{self.plugin_name} [{notice['batch']}] {notice['title']}：已提交 MP 通知队列")
                     else:
                         logger.warning(f"{self.plugin_name} [{notice['batch']}] 通知提交失败，将自动重试")
-        except (StoreBusy, OSError, ValueError):
+        except (StoreBusy, OSError, ValueError) as error:
             # Busy SQLite leaves the original queue/receipt intact. Malformed
             # receipts and filesystem faults remain visible; never discard them.
             self._notice_blocked = True
             now = time.monotonic()
             if self._notice_warning_at is None or now - self._notice_warning_at >= 60:
-                logger.warning(f"{self.plugin_name}：通知队列或回执暂不可用，已保留进度，下轮自动重试；持续失败时请检查插件数据目录")
+                logger.warning(
+                    f"{self.plugin_name}：通知队列或回执暂不可用（{type(error).__name__}），"
+                    f"已保留进度，下轮自动重试；持续失败时请检查插件数据目录"
+                )
                 self._notice_warning_at = now
         finally:
             self._notifying.release()

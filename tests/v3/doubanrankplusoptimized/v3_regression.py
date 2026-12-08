@@ -927,7 +927,7 @@ class HistoryPageTests(unittest.TestCase):
 
 class ContractTests(unittest.TestCase):
     def test_version_api_models_auth_and_clone_paths(self):
-        self.assertEqual(MOD.DoubanRankPlusOptimized.plugin_version, "2.4.1")
+        self.assertEqual(MOD.DoubanRankPlusOptimized.plugin_version, "2.4.2")
         f = fixture()
         apis = {api["path"]: api for api in f.plugin.get_api()}
         self.assertEqual(apis["/delete_history"]["auth"], "bear")
@@ -1396,6 +1396,202 @@ class GovernanceTests(unittest.TestCase):
         del_ctx.__enter__.return_value.execute.assert_called_once_with(
             91, types.SimpleNamespace(username="豆瓣榜单订阅Plus优化版", is_superuser=True),
         )
+
+    def test_v242_namespace_isolation_group_probe_multiep_and_emby_verified_add(self):
+        from tempfile import TemporaryDirectory
+        gov = MOD.governance
+        wash = MOD.wash
+
+        # 1. Rejected real release group MUST NOT be stripped to probe official groups; group-less technical suffixes still probe.
+        chain = Mock()
+        chain.systemconfig = types.SimpleNamespace(get=lambda *_: ["国产剧"])
+
+        def strict_official(_groups, torrents, mediainfo=None):
+            for t in torrents:
+                if "-HHWEB" in t.title or "-ADWeb" in t.title:
+                    t.pri_order = 94
+                    return [t]
+            return []
+
+        chain.filter_torrents.side_effect = strict_official
+        tv_media = copy.copy(self.f.mediachain.recognize_media.return_value)
+        tv_media.type = MediaType.TV
+        self.assertEqual(
+            gov.score_media_filename(chain, tv_media, "BadShow.2026.S01E01.2160p.WEB-DL.DV.H.265-GarbageGroup.mkv"),
+            1,
+        )
+        self.assertEqual(
+            gov.score_media_filename(chain, tv_media, "GoodShow.2026.S01E01.2160p.WEB-DL.DV.H.265.10-bit.strm"),
+            93,
+        )
+
+        # 2. Movie vs TV TMDB ID namespace collision & tupei/dedup_backup exclusion + strict multi-episode parsing.
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            movie_dir = root / "Movies" / "欧美电影" / "镜子 (1975) {tmdb-1396}"
+            tv_dir = root / "TvShows" / "欧美剧" / "绝命毒师 (2008) {tmdb-1396}"
+            tupei_dir = root / "tupei" / "Movies" / "欧美电影" / "镜子 (1975) {tmdb-1396}"
+            backup_dir = root / "dedup_backup_2026" / "Movies" / "镜子 (1975) {tmdb-1396}"
+            for d in (movie_dir, tv_dir / "Season 1", tv_dir / "Season 10", tupei_dir, backup_dir):
+                d.mkdir(parents=True)
+            (movie_dir / "镜子.1975.1080p.BluRay.strm").write_text("/m")
+            (tupei_dir / "镜子.1975.2160p.Remux-HHWEB.strm").write_text("/tupei")
+            (backup_dir / "镜子.1975.2160p.Remux-HHWEB.strm").write_text("/bak")
+            (tv_dir / "Season 1" / "绝命毒师.S01E01-2026.2160p.WEB-DL-HHWEB.strm").write_text("/t1")
+            (tv_dir / "Season 1" / "绝命毒师.S01E03 - 4-5-1.2160p.WEB-DL-HHWEB.strm").write_text("/t3")
+            (tv_dir / "Season 1" / "绝命毒师.S01E12 - 2%.2160p.WEB-DL-HHWEB.strm").write_text("/t12")
+            (tv_dir / "Season 1" / "绝命毒师.S01E14-10-bit.2160p.WEB-DL-HHWEB.strm").write_text("/t14")
+            (tv_dir / "Season 1" / "绝命毒师.S01E24-S02E01.2160p.WEB-DL-HHWEB.strm").write_text("/t24")
+            (tv_dir / "Season 10" / "绝命毒师.S10E17-18.1080p.WEB-DL-HHWEB.strm").write_text("/t1718")
+
+            idx = gov.build_strm_work_index((root,))
+            self.assertEqual(gov.locate_library_work_dirs((root,), MediaSource.TMDB, "1396", work_index=idx, mtype=MediaType.MOVIE), [movie_dir])
+            self.assertEqual(gov.locate_library_work_dirs((root,), MediaSource.TMDB, "1396", work_index=idx, mtype=MediaType.TV), [tv_dir])
+            self.assertEqual(gov.locate_library_work_dirs((root,), MediaSource.TMDB, "1396", mtype=MediaType.MOVIE), [movie_dir])
+            self.assertEqual(gov.locate_library_work_dirs((root,), MediaSource.TMDB, "1396", mtype=MediaType.TV), [tv_dir])
+
+            # Movie baseline must NOT pick up TV's 2160p HHWEB or tupei/backup dirs.
+            movie_media = copy.copy(self.f.mediachain.recognize_media.return_value)
+            movie_media.type = MediaType.MOVIE
+            movie_media.media_id = "1396"
+            movie_media.tmdb_id = 1396
+            chain.filter_torrents.side_effect = lambda _g, ts, mediainfo=None: [
+                setattr(t, "pri_order", 100 if "2160p" in t.title else 60) or t for t in ts
+            ]
+            mb = gov.infer_library_baseline(chain, movie_media, strm_roots=(root,), rule_groups=["外语电影"], work_index=idx)
+            self.assertEqual(mb["current_priority"], 60)
+
+            # Strict multi-episode parsing checks.
+            s1 = gov._collect_strm_files(tv_dir, MediaType.TV, 1)
+            self.assertEqual(sorted(s1.keys()), [1, 3, 12, 14, 24])
+            s10 = gov._collect_strm_files(tv_dir, MediaType.TV, 10)
+            self.assertEqual(sorted(s10.keys()), [17, 18])
+
+            # 3. release_finished & resolve_optimal_save_path handle total_episode=None and trailing slash safely.
+            no_total_media = copy.copy(tv_media)
+            no_total_media.media_id = "999999"
+            no_total_media.tmdb_id = 999999
+            no_total_media.seasons = {}
+            no_total_media.season_info = []
+            tmdb_mock = Mock()
+            tmdb_mock.tmdb_info.return_value = {"id": 999999, "status": "Ended", "seasons": []}
+            pseudo_none = types.SimpleNamespace(type=MediaType.TV.value, season=1, total_episode=None)
+            self.assertFalse(wash.release_finished(pseudo_none, no_total_media, tmdb_mock, datetime.date(2026, 12, 8)))
+            self.assertEqual(
+                gov.resolve_optimal_save_path(
+                    "/updating/", no_total_media, tmdb_mock, season=1, today=datetime.date(2026, 12, 8),
+                    strm_roots=(root,), main_tv_path="/main", updating_tv_path="/updating", allow_host_discovery=False,
+                ),
+                "/updating",
+            )
+
+            # 4. Initial add MUST verify season episodes in Emby (never seed unverified Season 2 or dangling E03).
+            tv_fix = fixture(mtype=MediaType.TV, title="Multi S02", all_seasons=False)
+            p = tv_fix.plugin
+            p._enabled = True
+            p._strm_roots = str(root)
+            m2 = copy.copy(tv_fix.mediachain.recognize_media.return_value)
+            m2.media_id = "1396"
+            m2.tmdb_id = 1396
+            m2.seasons = {1: [1, 2], 2: [1, 2]}
+            m2.season_info = [
+                {"season_number": 1, "episode_count": 2, "air_date": "2024-01-01"},
+                {"season_number": 2, "episode_count": 2, "air_date": "2026-01-01"},
+            ]
+            s2_dir = tv_dir / "Season 2"
+            s2_dir.mkdir(parents=True)
+            (s2_dir / "绝命毒师.S02E01.2160p.WEB-DL-HHWEB.strm").write_text("/unverified")
+            (s2_dir / "绝命毒师.S02E02.2160p.WEB-DL-HHWEB.strm").write_text("/unverified")
+            p.subscribechain.systemconfig = types.SimpleNamespace(get=lambda *_: ["欧美剧"])
+            p.subscribechain.filter_torrents.side_effect = lambda _g, ts, mediainfo=None: [
+                setattr(t, "pri_order", 95) or t for t in ts
+            ]
+            # Emby has ONLY Season 1, NOT Season 2!
+            tv_fix.mediachain.media_exists.return_value = types.SimpleNamespace(
+                type=MediaType.TV, server="Emby", itemid="42", seasons={1: [1, 2]},
+            )
+            lib = Mock()
+            lib.iteminfo.return_value = types.SimpleNamespace(media_source=MediaSource.TMDB, media_id="1396")
+            with patch.object(MOD, "MediaServerChain", return_value=lib):
+                st_s2, _ = p._DoubanRankPlusOptimized__checke_and_add_subscribe(MetaInfo("Multi S02"), m2, 2, "/tv")
+            self.assertEqual(st_s2, MOD.Status.SUBSCRIPTION_ADDED)
+            self.assertNotIn("episode_priority", tv_fix.rows[2])
+
+        # 5. Timezone-aware vs naive datetime normalization in wash_due never raises TypeError & ignores invalid dates.
+        self.assertTrue(
+            wash.wash_due(
+                "2026-01-01T00:00:00+00:00",
+                "2026-01-02 08:00:00",
+                10,
+                datetime.datetime(2026, 1, 12, 8, 0, 0, tzinfo=datetime.timezone(datetime.timedelta(hours=8))),
+            )
+        )
+        self.assertFalse(
+            wash.wash_due(
+                "2026-01-01T00:00:00Z",
+                "2026-01-02 08:00:00",
+                10,
+                datetime.datetime(2026, 1, 12, 7, 59, 0),
+            )
+        )
+        self.assertIsNone(wash.parse_local_datetime("not-a-date"))
+        self.assertFalse(wash.wash_due("not-a-date", "2026-01-02", 10, datetime.datetime(2026, 2, 1)))
+
+        # 6. Adversarial probe edge cases (no false positives on E02/HDR10+/DTS-ES/1080i; catches -Garbage-HD/-Bad.Group/.mkv.strm)
+        chain.filter_torrents.side_effect = strict_official
+        for groupless in (
+            "Show.2024.S01E01-E02.2160p.WEB-DL.strm",
+            "Show.2024.S01E01-S01E02.2160p.WEB-DL.strm",
+            "Movie.2024.2160p.WEB-DL-HDR10+.strm",
+            "Movie.2024.2160p.WEB-DL.DTS-ES.strm",
+            "Movie.2024.2160p.WEB-DL-1080i.strm",
+        ):
+            self.assertEqual(gov.score_media_filename(chain, tv_media, groupless), 93, groupless)
+        for bad_grouped in (
+            "Show.2024.S01E01.2160p.WEB-DL-Garbage-HD.mkv",
+            "Show.2024.S01E01.2160p.WEB-DL-Trash-WEB.mkv",
+            "Show.2024.S01E01.2160p.WEB-DL-Bad.Group.mkv",
+            "Show.2024.S01E01.2160p.WEB-DL-BadGroup.CHS.mkv",
+            "Show.2024.S01E01.2160p.WEB-DL-GarbageGroup.mkv.strm",
+        ):
+            self.assertEqual(gov.score_media_filename(chain, tv_media, bad_grouped), 1, bad_grouped)
+
+        # 7. Adversarial multi-episode edge cases (channels/decimals/chained hyphens/cross-season) + bounded root classification
+        with TemporaryDirectory() as tmp2:
+            parent_trap = Path(tmp2) / "tv" / "strm_root"
+            flat_anime = parent_trap / "Anime" / "日番" / "Frieren (2023) {tmdb-209867}"
+            doc_flat = parent_trap / "纪录片" / "Planet (2024) {tmdb-8888}"
+            movie_under_tv_mount = parent_trap / "纪录片" / "SoloDoc (2024) {tmdb-8889}"
+            for d in (flat_anime, doc_flat, movie_under_tv_mount):
+                d.mkdir(parents=True)
+            (flat_anime / "[VCB-Studio] Frieren - 01.strm").write_text("/a1")
+            (doc_flat / "Planet.S01E01-5.1.2160p.strm").write_text("/d1")
+            (doc_flat / "Planet.S01E01-7.1.TrueHD.strm").write_text("/d2")
+            (doc_flat / "Planet.S01E01-60.fps.2160p.strm").write_text("/d3")
+            (doc_flat / "Planet.S03E03-4-5-1.2160p.strm").write_text("/d4")
+            (doc_flat / "Planet.S00E01-S01E02.2160p.strm").write_text("/d5")
+            (movie_under_tv_mount / "SoloDoc.2024.2160p.strm").write_text("/m1")
+
+            self.assertEqual(gov._classify_work_dir_media_type(flat_anime, roots=(parent_trap,)), MediaType.TV)
+            # Ancestor "/tv/" outside strm_root must NOT misclassify a movie inside strm_root as TV!
+            self.assertEqual(gov._classify_work_dir_media_type(movie_under_tv_mount, roots=(parent_trap,)), MediaType.MOVIE)
+            self.assertEqual(sorted(gov._collect_strm_files(doc_flat, MediaType.TV, 1).keys()), [1, 2])
+            self.assertEqual(sorted(gov._collect_strm_files(doc_flat, MediaType.TV, 3).keys()), [3])
+
+            # Emby outage during initial add must degrade cleanly and still create subscription.
+            tv_fix2 = fixture(mtype=MediaType.MOVIE, title="Outage", all_seasons=False)
+            p2 = tv_fix2.plugin
+            p2._enabled = True
+            p2._strm_roots = str(parent_trap)
+            m_out = copy.copy(tv_fix2.mediachain.recognize_media.return_value)
+            broken_lib = Mock()
+            broken_lib.iteminfo.side_effect = RuntimeError("emby timeout")
+            tv_fix2.mediachain.media_exists.return_value = types.SimpleNamespace(
+                type=MediaType.MOVIE, server="Emby", itemid="9", seasons=None,
+            )
+            with patch.object(MOD, "MediaServerChain", return_value=broken_lib):
+                st_out, _ = p2._DoubanRankPlusOptimized__checke_and_add_subscribe(MetaInfo("Outage"), m_out, None, "/movies")
+            self.assertEqual(st_out, MOD.Status.SUBSCRIPTION_ADDED)
 
 
 if __name__ == "__main__":

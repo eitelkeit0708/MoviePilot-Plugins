@@ -1,13 +1,63 @@
 """Completion policy for subscriptions created by this plugin instance."""
 
 from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 from app.schemas.types import MediaType
+from app.sdk.config import settings
 from app.sdk.media import resolve_media_identity
 
 
 SUBSCRIPTION_DAYS = {"movie_subscription_days": 360, "full_subscription_days": 180, "episode_subscription_days": 90}
 WASH_DAYS = {key.replace("_subscription_", "_wash_"): days // 2 for key, days in SUBSCRIPTION_DAYS.items()}
+
+
+def _configured_tzinfo():
+    tz_name = str(getattr(settings, "TZ", None) or "").strip()
+    if not tz_name:
+        return None
+    try:
+        return ZoneInfo(tz_name)
+    except Exception:
+        pass
+    try:
+        import pytz
+
+        return pytz.timezone(tz_name)
+    except Exception:
+        return None
+
+
+def current_local_now():
+    """Return current wall-clock datetime in MoviePilot's configured TZ (naive)."""
+    tz = _configured_tzinfo()
+    if tz is not None:
+        return datetime.now(tz).replace(tzinfo=None)
+    return datetime.now()
+
+
+def parse_local_datetime(value):
+    """Parse ISO datetime or pass datetime through, normalizing aware values to MP's TZ (naive)."""
+    if not value:
+        return None
+    if isinstance(value, datetime):
+        dt = value
+    else:
+        text = str(value).strip()
+        if not text:
+            return None
+        if text.endswith(("Z", "z")):
+            text = text[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(text)
+        except ValueError:
+            return None
+    if dt.tzinfo is not None:
+        tz = _configured_tzinfo()
+        if tz is not None:
+            return dt.astimezone(tz).replace(tzinfo=None)
+        return dt.astimezone().replace(tzinfo=None)
+    return dt
 
 
 def wash_days(value, default):
@@ -65,11 +115,14 @@ def release_finished(subscribe, media, media_chain, today):
 
     if not media.tmdb_id:
         return False
+    season = getattr(subscribe, "season", None)
+    total_episode = getattr(subscribe, "total_episode", None)
+    if season is None or isinstance(total_episode, bool) or not isinstance(total_episode, int) or total_episode <= 0:
+        return False
     tmdb_id = int(media.tmdb_id)
     series = media_chain.tmdb_info(tmdb_id, MediaType.TV) or {}
     if series.get("id") != tmdb_id:
         return False
-    season = subscribe.season
     next_episode = series.get("next_episode_to_air") or {}
     if next_episode and (next_episode.get("season_number") is None or next_episode["season_number"] <= season):
         return False
@@ -79,17 +132,17 @@ def release_finished(subscribe, media, media_chain, today):
     terminal_series = series.get("status") in {"Ended", "Canceled"} and series.get("in_production") is not True
     if not last_aired or last_aired > today or last_season is None or last_season < season:
         return False
-    if last_season == season and last.get("episode_number") != subscribe.total_episode:
+    if last_season == season and last.get("episode_number") != total_episode:
         return False
     if last_season == season and last.get("episode_type") == "mid_season":
         return False
 
     declared = next((row.get("episode_count") for row in (series.get("seasons") or [])
                      if row.get("season_number") == season), None)
-    if declared != subscribe.total_episode:
+    if declared != total_episode:
         return False
     detail = media_chain.tmdb_info(tmdb_id, MediaType.TV, season=season) or {}
-    expected = set(range(1, subscribe.total_episode + 1))
+    expected = set(range(1, total_episode + 1))
     rows = detail.get("episodes") or []
     episodes = {row.get("episode_number"): parse_date(row.get("air_date")) for row in rows}
     if (detail.get("season_number") != season or len(rows) != len(expected) or set(episodes) != expected
@@ -105,8 +158,12 @@ def wash_due(ready_since, last_update, days, now):
     """Start at verified completeness, and extend after later download activity."""
     if not days:
         return False
-    anchor = datetime.fromisoformat(ready_since)
+    anchor = parse_local_datetime(ready_since)
+    now_dt = parse_local_datetime(now)
+    if anchor is None or now_dt is None:
+        return False
     if last_update:
-        updated = datetime.fromisoformat(last_update)
-        anchor = max(anchor, updated)
-    return now >= anchor + timedelta(days=days)
+        updated = parse_local_datetime(last_update)
+        if updated is not None:
+            anchor = max(anchor, updated)
+    return now_dt >= anchor + timedelta(days=days)

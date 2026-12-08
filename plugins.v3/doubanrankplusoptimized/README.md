@@ -1,4 +1,4 @@
-# 豆瓣榜单订阅Plus优化版 2.4.1 (V3)
+# 豆瓣榜单订阅Plus优化版 2.4.2 (V3)
 
 V3-only port of `DoubanRankPlusOptimized` 1.0.11. Preserves the accepted V2
 workflow: RSS parsing/filtering, year/rating checks, movie wash with

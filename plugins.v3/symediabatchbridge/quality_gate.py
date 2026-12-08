@@ -24,16 +24,34 @@ _SKIP_EXTRA_DIRS = {
     "samples", "sample", "behind the scenes", "deleted scenes", "interviews",
 }
 _GENERIC_PATH_NAMES = {
-    "", ".", "电影", "电视剧", "anime", "movies", "tvshows", "tv",
-    "updatingshows", "tupei", "media", "strm", "115",
+    "", ".", "电影", "电视剧", "anime", "movies", "movie", "tvshows", "tvshow", "tv",
+    "series", "updatingshows", "tupei", "media", "strm", "115",
 }
 
 _SKIP_SAMPLE_RE = re.compile(r"(?<![A-Za-z0-9])(?:sample|trailer)(?![A-Za-z0-9])", re.IGNORECASE)
-_SEASON_EP_BLOCK_RE = re.compile(
-    r"(?<![A-Za-z0-9])S(\d{1,3})((?:E\d{1,4}(?:\s*[-~]\s*(?:S\d{1,3})?E\d{1,4})?)+)(?![A-Za-z0-9])",
+_SEASON_DIR_RE = re.compile(r"^(?:season\s*\d+|specials)$", re.IGNORECASE)
+_FLAT_EP_HINT_RE = re.compile(
+    r"(?:(?<![A-Za-z0-9])(?:EP?\d{1,4}|OVA\d*|SP\d*)(?![A-Za-z0-9])|第\s*\d{1,4}\s*[集话話]|\s-\s*\d{2,3}(?![A-Za-z0-9]))",
     re.IGNORECASE,
 )
-_EPISODE_PAIR_RE = re.compile(r"E(\d{1,4})(?:\s*[-~]\s*(?:S\d{1,3})?E(\d{1,4}))?", re.IGNORECASE)
+_OMITTED_EP_STOP = r"(?![A-Za-z0-9%]|\.\d{1,2}(?![A-Za-z0-9])|[-~]\d|-(?:bit|fps)(?![A-Za-z0-9])|\.(?:bit|fps)(?![A-Za-z0-9]))"
+_SEASON_EP_BLOCK_RE = re.compile(
+    rf"(?<![A-Za-z0-9])S(\d{{1,3}})"
+    rf"((?:E\d{{1,4}}(?:\s*[-~]\s*(?:S\d{{1,3}})?E\d{{1,4}}|[-~]\d{{1,4}}{_OMITTED_EP_STOP})?)+)"
+    rf"(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+_EPISODE_PAIR_RE = re.compile(
+    rf"E(\d{{1,4}})(?:\s*[-~]\s*(?:S(\d{{1,3}}))?E(\d{{1,4}})|[-~](\d{{1,4}}){_OMITTED_EP_STOP})?",
+    re.IGNORECASE,
+)
+_MOVIE_DIR_TOKENS = {
+    "movies", "movie", "电影", "欧美电影", "华语电影", "外语电影", "动画电影", "日韩电影",
+}
+_TV_DIR_TOKENS = {
+    "tvshows", "tvshow", "tv", "updatingshows", "series", "电视剧", "剧集",
+    "国产剧", "欧美剧", "日韩剧", "日剧", "韩剧", "港台剧", "日漫", "国漫", "日番", "欧美漫", "动画剧集", "综艺",
+}
 _IDENTITY_TAG_RE = re.compile(
     r"[\{\[]\s*(?P<source>tmdbid|tmdb|doubanid|douban)\s*[:=\-]\s*(?P<id>[1-9]\d*)\s*[\}\]]",
     re.IGNORECASE,
@@ -59,22 +77,70 @@ KNOWN_SOURCE_RE = re.compile(
     re.IGNORECASE,
 )
 HD_RES_RE = re.compile(r"(?<![A-Za-z0-9])(?:2160p|1080[pi]|4k)(?![A-Za-z0-9])", re.IGNORECASE)
-GROUP_TRAILING_RE = re.compile(r"(?<!WEB)[-@]([A-Za-z0-9][A-Za-z0-9_&+]{1,31})$")
+GROUP_TRAILING_RE = re.compile(r"(?<!WEB)[-@]([A-Za-z0-9][A-Za-z0-9_&+]{1,31})$", re.IGNORECASE)
+_GROUP_TAIL_COMPOUND_RE = re.compile(
+    r"[-@]([A-Za-z0-9][A-Za-z0-9_&+]{1,31})(?:([-.])([A-Za-z0-9][A-Za-z0-9_&+]{0,31}))?$",
+    re.IGNORECASE,
+)
+_EPISODE_TOKEN_RE = re.compile(r"^(?:S\d{1,3})?E\d{1,4}$", re.IGNORECASE)
 NON_GROUP_TOKENS = {
-    "H264", "H265", "X264", "X265", "HEVC", "AVC", "10BIT", "8BIT",
-    "1080P", "2160P", "720P", "4K", "HDR", "HDR10", "HDR10PLUS", "DOVI", "DV",
-    "ATMOS", "TRUEHD", "DDP", "DDP5", "AAC", "FLAC", "DTS", "MA",
-    "BLURAY", "REMUX", "WEBDL", "WEBRIP", "HQ", "60FPS", "NF", "AMZN", "DSNP",
+    "H264", "H265", "X264", "X265", "HEVC", "AVC", "AV1", "VP9",
+    "10BIT", "8BIT", "12BIT", "BIT",
+    "480P", "576P", "720P", "1080P", "1080I", "2160P", "4K", "UHD",
+    "HDR", "HDR10", "HDR10+", "HDR10PLUS", "PLUS", "DOVI", "DV", "SDR", "HLG", "VIVID",
+    "ATMOS", "TRUEHD", "DDP", "DDP+", "DDP5", "DD", "DD+", "DD5", "AC3", "EAC3",
+    "AAC", "FLAC", "DTS", "MA", "HD", "ES", "HR", "EX", "LPCM", "PCM", "OPUS", "MP3",
+    "BLURAY", "BLU", "REMUX", "WEBDL", "WEBRIP", "WEB", "HDTV", "DVDRIP", "RIP",
+    "HQ", "EDR", "FPS", "24FPS", "25FPS", "30FPS", "50FPS", "60FPS", "120FPS",
+    "NF", "AMZN", "DSNP", "PROPER", "REPACK", "INTERNAL", "EXTENDED", "UNRATED", "IMAX",
+    "SUB", "MULTI", "DUAL", "AUDIO", "2AUDIO", "3AUDIO",
     "CHS", "CHT", "SC", "TC", "MP4", "MKV", "STRM", "DL", "RAY", "264", "265",
 }
+
+
+def _is_non_group_token(token: str) -> bool:
+    upper = str(token or "").strip().upper()
+    return (
+        not upper
+        or upper in NON_GROUP_TOKENS
+        or upper.isdigit()
+        or bool(_EPISODE_TOKEN_RE.fullmatch(upper))
+    )
+
+
+def has_explicit_release_group(norm_stem: str) -> bool:
+    """Return True when the filename already carries a real release group tag."""
+    tail_match = _GROUP_TAIL_COMPOUND_RE.search(norm_stem)
+    if tail_match:
+        p1, sep, p2 = tail_match.group(1), tail_match.group(2), tail_match.group(3)
+        if sep is None:
+            if not _is_non_group_token(p1):
+                return True
+        elif sep == "-":
+            if not _is_non_group_token(p1) or not _is_non_group_token(p2):
+                return True
+        else:
+            if not _is_non_group_token(p1):
+                return True
+    try:
+        from app.sdk.media import MetaInfo
+
+        team = str(getattr(MetaInfo(norm_stem), "resource_team", None) or "").strip()
+        if team and not _is_non_group_token(team):
+            return True
+    except Exception:
+        pass
+    return False
 
 
 def normalize_media_stem_for_rules(filename: str) -> str:
     """Normalize .strm/video filenames so MP V3 rules score library & incoming media identically."""
     stem = Path(str(filename or "")).name
+    if stem.lower().endswith(".strm"):
+        stem = stem[:-5]
     lowered = stem.lower()
     for suffix in _VIDEO_SUFFIXES:
-        if lowered.endswith(suffix):
+        if suffix != ".strm" and lowered.endswith(suffix):
             stem = stem[:-len(suffix)]
             break
     if BLURAY_RE.search(stem) and not REMUX_RE.search(stem):
@@ -136,7 +202,62 @@ def _extract_identity_tags(text: str) -> list[tuple[str, str]]:
     return tags
 
 
-def locate_scoped_work_dirs(roots, media_source: str, media_id: str, *, tupei: bool) -> list[Path]:
+def _relative_parent_parts(work_dir: Path, roots=()) -> tuple[str, ...]:
+    for root in roots:
+        try:
+            rel = work_dir.relative_to(root)
+            return rel.parts[:-1]
+        except ValueError:
+            continue
+    return work_dir.parts[:-1]
+
+
+def _classify_work_dir_media_type(work_dir: Path, roots=()) -> str | None:
+    """Classify a `{tmdb-...}` work directory as '电影' or '电视剧' to prevent TMDB ID collisions."""
+    for part in reversed(_relative_parent_parts(work_dir, roots)):
+        low = part.strip().casefold()
+        if low in _MOVIE_DIR_TOKENS:
+            return "电影"
+        if low in _TV_DIR_TOKENS:
+            return "电视剧"
+    try:
+        strm_count = 0
+        with os.scandir(work_dir) as entries:
+            for entry in entries:
+                if entry.name.startswith("."):
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    if _SEASON_DIR_RE.fullmatch(entry.name.strip()):
+                        return "电视剧"
+                elif entry.is_file(follow_symlinks=False) and entry.name.lower().endswith(".strm"):
+                    stem = Path(entry.name).stem
+                    if _SEASON_EP_BLOCK_RE.search(stem) or _FLAT_EP_HINT_RE.search(stem):
+                        return "电视剧"
+                    try:
+                        from app.schemas.types import MediaType
+                        from app.sdk.media import MetaInfo
+
+                        if getattr(MetaInfo(stem, mtype=MediaType.TV), "begin_episode", None) is not None:
+                            return "电视剧"
+                    except Exception:
+                        pass
+                    if not _SKIP_SAMPLE_RE.search(stem):
+                        strm_count += 1
+        if strm_count == 1:
+            return "电影"
+    except OSError:
+        pass
+    return None
+
+
+def _matches_work_dir_media_type(work_dir: Path, mtype: str | None, roots=()) -> bool:
+    if not mtype:
+        return True
+    detected = _classify_work_dir_media_type(work_dir, roots=roots)
+    return detected is None or detected == mtype
+
+
+def locate_scoped_work_dirs(roots, media_source: str, media_id: str, *, tupei: bool, mtype: str | None = None) -> list[Path]:
     """Locate matching `{tmdb-...}` work directories inside the route's isolated STRM pools."""
     key = (_canonical_source(media_source), str(media_id or "").strip())
     if not all(key):
@@ -176,7 +297,7 @@ def locate_scoped_work_dirs(roots, media_source: str, media_id: str, *, tupei: b
                         continue
                     tags = _extract_identity_tags(subdir.name)
                     if tags:
-                        if key in tags and subdir not in seen:
+                        if key in tags and subdir not in seen and _matches_work_dir_media_type(subdir, mtype, roots=(scan_root, root)):
                             seen.add(subdir)
                             matched.append(subdir)
                         continue
@@ -186,7 +307,11 @@ def locate_scoped_work_dirs(roots, media_source: str, media_id: str, *, tupei: b
 
 
 def strm_target_alive(strm_path: Path) -> bool:
-    """Verify the .strm target exists when its CloudNAS/media mount root is mounted locally."""
+    """Verify the .strm target exists when its CloudNAS/media mount root is mounted locally.
+
+    Conservatively returns True on transient FUSE/mount errors or an unmounted empty
+    mountpoint directory so CD2 hiccups never allow downgrade overwrites.
+    """
     try:
         text = strm_path.read_text(encoding="utf-8", errors="ignore")
     except OSError:
@@ -200,10 +325,19 @@ def strm_target_alive(strm_path: Path) -> bool:
     if not target:
         return False
     norm = target.replace("\\", "/")
+    if "://" in norm:
+        return True
     if "/media/" in norm:
-        mount_media_root = Path(norm.split("/media/", 1)[0] + "/media")
-        if mount_media_root.is_dir():
+        mount_media_root = Path(norm.rsplit("/media/", 1)[0] + "/media")
+        try:
+            if not mount_media_root.is_dir():
+                return True
+            with os.scandir(mount_media_root) as it:
+                if next(it, None) is None:
+                    return True
             return Path(target).is_file()
+        except OSError:
+            return True
     return True
 
 
@@ -250,13 +384,31 @@ def _extract_season_episodes(filename: str) -> tuple[list[tuple[int, int]], bool
         season = int(block.group(1))
         if season == 0:
             saw_zero = True
-            continue
         for ep_match in _EPISODE_PAIR_RE.finditer(block.group(2)):
             first = int(ep_match.group(1))
-            last = int(ep_match.group(2) or first)
-            if first <= last <= first + _MAX_EPISODE_SPAN:
-                for ep in range(first, last + 1):
-                    pairs.append((season, ep))
+            end_season = ep_match.group(2)
+            explicit_last = ep_match.group(3)
+            omitted_last = ep_match.group(4)
+            if explicit_last is not None and end_season is not None and int(end_season) != season:
+                if season != 0:
+                    pairs.append((season, first))
+                if int(end_season) == 0:
+                    saw_zero = True
+                else:
+                    pairs.append((int(end_season), int(explicit_last)))
+                continue
+            if season == 0:
+                continue
+            if explicit_last is not None:
+                last = int(explicit_last)
+                span = range(first, last + 1) if first <= last <= first + _MAX_EPISODE_SPAN else (first,)
+            elif omitted_last is not None:
+                last = int(omitted_last)
+                span = range(first, last + 1) if first < last <= first + _MAX_EPISODE_SPAN else (first,)
+            else:
+                span = (first,)
+            for ep in span:
+                pairs.append((season, ep))
     return list(dict.fromkeys(pairs)), saw_zero
 
 
@@ -299,11 +451,12 @@ def _category_from_parts(parts) -> str:
     return ""
 
 
-def _category_from_work_dir(work_dir: Path) -> str:
-    for parent in (work_dir.parent, work_dir.parent.parent):
-        name = parent.name.strip()
-        if name and name.casefold() not in _GENERIC_PATH_NAMES and not _IDENTITY_TAG_RE.search(name):
-            return name
+def _category_from_work_dir(work_dir: Path, roots=()) -> str:
+    rel_parents = _relative_parent_parts(work_dir, roots)
+    for name in reversed(rel_parents[-2:]):
+        cleaned = str(name or "").strip()
+        if cleaned and cleaned.casefold() not in _GENERIC_PATH_NAMES and not _IDENTITY_TAG_RE.search(cleaned):
+            return cleaned
     return ""
 
 
@@ -369,9 +522,9 @@ def _resolve_transfer_context(host, history_id, cache: dict) -> dict:
     return ctx
 
 
-def _collect_work_dir_baselines(work_dir: Path, mtype: str, scorer, default_ctx: dict) -> dict[tuple[int | None, int], list[tuple[int, float, str]]]:
+def _collect_work_dir_baselines(work_dir: Path, mtype: str, scorer, default_ctx: dict, roots=()) -> dict[tuple[int | None, int], list[tuple[int, float, str]]]:
     """Return unit -> list of (score, mtime, strm_name) for alive .strm files in work_dir."""
-    cat = _category_from_work_dir(work_dir)
+    cat = _category_from_work_dir(work_dir, roots=roots)
     ctx = {**default_ctx}
     if not ctx.get("category") and cat:
         ctx["category"] = cat
@@ -399,6 +552,26 @@ def _collect_work_dir_baselines(work_dir: Path, mtype: str, scorer, default_ctx:
             unit_keys = [(None, 0)]
         else:
             pairs, saw_zero = _extract_season_episodes(strm.name)
+            if not pairs and not saw_zero:
+                try:
+                    from app.schemas.types import MediaType
+                    from app.sdk.media import MetaInfo
+
+                    meta = MetaInfo(strm.stem, mtype=MediaType.TV)
+                    begin_s = getattr(meta, "begin_season", None)
+                    if begin_s == 0:
+                        saw_zero = True
+                    elif isinstance(begin_s, int) and begin_s > 0:
+                        ep_list = list(getattr(meta, "episode_list", None) or ())
+                        if ep_list and len(ep_list) <= _MAX_EPISODE_SPAN + 1:
+                            pairs = [(begin_s, int(ep)) for ep in ep_list]
+                        else:
+                            b_ep = getattr(meta, "begin_episode", None)
+                            e_ep = getattr(meta, "end_episode", None) or b_ep
+                            if b_ep is not None and e_ep is not None and int(b_ep) <= int(e_ep) <= int(b_ep) + _MAX_EPISODE_SPAN:
+                                pairs = [(begin_s, ep) for ep in range(int(b_ep), int(e_ep) + 1)]
+                except Exception:
+                    pass
             if saw_zero and not pairs:
                 continue
             if not pairs:
@@ -522,16 +695,29 @@ def evaluate_candidates(job, candidates, config, host, store, *, defer_locals=()
                 merged_media["category"] = rel_cat
         merged_media["type"] = mtype
 
-        work_dirs = locate_scoped_work_dirs(roots, media_source, media_id, tupei=tupei) if roots else []
+        work_dirs = locate_scoped_work_dirs(roots, media_source, media_id, tupei=tupei, mtype=mtype) if roots else []
+        if not merged_media.get("category") and not merged_media.get("media_category_id"):
+            for work_dir in work_dirs:
+                work_cat = _category_from_work_dir(work_dir, roots=roots)
+                if work_cat:
+                    merged_media["category"] = work_cat
+                    break
         baseline_map = {}
         for work_dir in work_dirs:
             cache_key = (work_dir, mtype, merged_media.get("category") or "", merged_media.get("media_category_id") or "")
             if cache_key not in dir_cache:
-                dir_cache[cache_key] = _collect_work_dir_baselines(work_dir, mtype, scorer, merged_media)
+                dir_cache[cache_key] = _collect_work_dir_baselines(work_dir, mtype, scorer, merged_media, roots=roots)
             for uk, rows in dir_cache[cache_key].items():
                 baseline_map.setdefault(uk, []).extend(rows)
 
-        recent_key = (_canonical_source(media_source), str(media_id), mtype, tupei)
+        recent_key = (
+            _canonical_source(media_source),
+            str(media_id),
+            mtype,
+            tupei,
+            merged_media.get("category") or "",
+            merged_media.get("media_category_id") or "",
+        )
         if recent_key not in recent_cache:
             recent_cache[recent_key] = _collect_recent_handoff_baselines(
                 store, job, tupei=tupei, mtype=mtype, media_source=media_source,

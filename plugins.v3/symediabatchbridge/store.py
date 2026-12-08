@@ -13,7 +13,7 @@ import uuid
 from .domain import batch_name, Awaiting
 from .activity import changes, notice_text, event
 from .media import migrate_identity, notification_media
-from .database import CONNECT_TIMEOUT, database_operation
+from .database import CONNECT_TIMEOUT, database_operation, is_busy
 
 
 class Store:
@@ -24,6 +24,12 @@ class Store:
         self.path = directory / "batches.sqlite3"
         self.lock_path = directory / "worker.lock"
         with self.connect() as db:
+            try:
+                # WAL lets concurrent notice/UI readers proceed without blocking worker writes.
+                db.execute("PRAGMA journal_mode=WAL")
+            except sqlite3.OperationalError as error:
+                if is_busy(error):
+                    raise
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS batches (

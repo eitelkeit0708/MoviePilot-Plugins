@@ -2,9 +2,9 @@
 
 import re
 from dataclasses import replace
-from datetime import datetime
 
 from .governance import mutation_actor
+from .wash import parse_local_datetime
 from app.application.subscription.priority import (
     get_best_version_target_episodes,
     get_episode_priority,
@@ -35,7 +35,9 @@ def recover_failed_downloads(chain, subscribe, media, media_chain, missing):
     page_number = 1
     failed_tasks = {}
     failed_episodes = set()
-    started = datetime.fromisoformat(subscribe.date)
+    started = parse_local_datetime(subscribe.date)
+    if started is None:
+        return
     helper = DownloaderHelper()
     while unseen or failed_episodes:
         page = list_download_history(
@@ -43,7 +45,8 @@ def recover_failed_downloads(chain, subscribe, media, media_chain, missing):
             {"page": page_number, "count": 100},
         )
         for row in page.items:
-            if not row.date or datetime.fromisoformat(row.date) < started:
+            row_dt = parse_local_datetime(row.date) if row.date else None
+            if not row_dt or row_dt < started:
                 continue
             note = row.note if isinstance(row.note, dict) else {}
             source = chain.parse_subscribe_source_keyword(note.get("source") or "") or {}
