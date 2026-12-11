@@ -1,12 +1,15 @@
 """Monotonic anti-downgrade quality gate against the local STRM media library."""
 
 from collections import deque
+import math
 import os
 from pathlib import Path, PurePosixPath
 import re
+import subprocess
 import time
 
 from . import subtitle_scope
+from .domain import check_stop
 from .media import work_identity
 from .ownership import SUBTITLES
 
@@ -14,6 +17,17 @@ DEFAULT_STRM_ROOTS = ("/vol2/1000/strm/115/media",)
 _MAX_EPISODE_SPAN = 200
 _RECENT_HANDOFF_WINDOW_SECONDS = 7200
 _EQUAL_TIER_TIMESTAMP_TOLERANCE = 5.0
+_FFPROBE_TIMEOUT_SECONDS = 10.0
+_PROBED_DURATION_CACHE_MAX = 256
+_TV_REF_MIN_SECONDS = 720.0
+_TV_TRUNCATED_RATIO = 0.45
+_TV_TRUNCATED_CAP_SECONDS = 480.0
+_TV_NEW_HQ_MIN_SECONDS = 240.0
+_MOVIE_MIN_SECONDS = 300.0
+_MOVIE_UNKNOWN_REF_MIN_SECONDS = 120.0
+_MOVIE_SHORT_REF_SECONDS = 600.0
+_NON_PROBEABLE_SUFFIXES = {".strm", ".iso"}
+_HIGH_BITRATE_HINT_RE = re.compile(r"(?<![A-Za-z0-9])(?:HQ|EDR)(?![A-Za-z0-9])", re.IGNORECASE)
 
 _VIDEO_SUFFIXES = (
     ".strm", ".mkv", ".mp4", ".ts", ".m2ts", ".avi", ".mov", ".wmv",
@@ -412,6 +426,168 @@ def _extract_season_episodes(filename: str) -> tuple[list[tuple[int, int]], bool
     return list(dict.fromkeys(pairs)), saw_zero
 
 
+def probe_video_duration(path: Path) -> float | None:
+    """Probe physical media duration in seconds via ffprobe; fails open (None) on unavailable/unreadable inputs."""
+    target = Path(path)
+    if target.suffix.casefold() in _NON_PROBEABLE_SUFFIXES:
+        return None
+    try:
+        if not target.is_file():
+            return None
+        proc = subprocess.run(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+                str(target),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=_FFPROBE_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    for line in (proc.stdout or "").splitlines():
+        token = line.strip()
+        if not token or token.upper() == "N/A":
+            continue
+        try:
+            dur = float(token)
+        except ValueError:
+            continue
+        if math.isfinite(dur) and dur > 0.0:
+            return dur
+    return None
+
+
+def _cached_probe_duration(job: dict | None, local: str, prober) -> float | None:
+    """Probe local video duration once per immutable (size, mtime_ns, ino) file signature."""
+    if not callable(prober):
+        return None
+    target = Path(local)
+    sig = None
+    try:
+        st = target.stat()
+        sig = [st.st_size, st.st_mtime_ns, st.st_ino]
+    except OSError:
+        return None
+
+    cache = job.get("probed_durations") if isinstance(job, dict) else None
+    if isinstance(cache, dict):
+        hit = cache.get(local)
+        if isinstance(hit, dict) and hit.get("sig") == sig:
+            sec = hit.get("seconds")
+            if isinstance(sec, (int, float)) and not isinstance(sec, bool) and math.isfinite(sec) and sec > 0.0:
+                return float(sec)
+
+    dur_s = prober(target)
+    if not isinstance(dur_s, (int, float)) or isinstance(dur_s, bool) or not math.isfinite(dur_s) or dur_s <= 0.0:
+        return None
+
+    if isinstance(job, dict):
+        cache = job.setdefault("probed_durations", {})
+        if len(cache) >= _PROBED_DURATION_CACHE_MAX and local not in cache:
+            oldest = next(iter(cache))
+            cache.pop(oldest, None)
+        cache[local] = {"sig": sig, "seconds": round(float(dur_s), 2)}
+    return float(dur_s)
+
+
+def _evaluate_truncated_duration(
+    local: str,
+    name_candidates: list[str],
+    mtype: str,
+    unit_keys: tuple[tuple[int | None, int], ...],
+    media_source: str,
+    media_id: str,
+    duration_ref_cache: dict,
+    prober,
+    ref_lookup=None,
+    *,
+    job: dict | None = None,
+) -> dict | None:
+    """Reject abnormally short/truncated trial rips before upload or Symedia handoff.
+
+    Normal-length videos (>= 8 min TV / >= 5 min movie) short-circuit immediately
+    after cached ffprobe with zero TMDB/Emby lookups and zero STRM directory scans.
+    Only suspiciously short clips resolve reference duration via TMDB -> Emby fallback.
+    """
+    if not callable(prober):
+        return None
+    if mtype == "电视剧" and any(s == 0 for s, _ in unit_keys):
+        return None
+    dur_s = _cached_probe_duration(job, local, prober)
+    if dur_s is None:
+        return None
+
+    if mtype == "电影" and dur_s >= _MOVIE_MIN_SECONDS:
+        return None
+    if mtype == "电视剧" and dur_s >= _TV_TRUNCATED_CAP_SECONDS:
+        return None
+
+    season = unit_keys[0][0] if mtype == "电视剧" and unit_keys else None
+    cache_key = (_canonical_source(media_source), str(media_id or ""), mtype, season)
+    if cache_key not in duration_ref_cache:
+        ref_val = None
+        if callable(ref_lookup) and media_source and media_id:
+            try:
+                looked = ref_lookup(_canonical_source(media_source), str(media_id), mtype, season)
+                if isinstance(looked, (int, float)) and not isinstance(looked, bool) and math.isfinite(looked) and looked > 30.0:
+                    ref_val = float(looked)
+            except Exception:
+                pass
+        duration_ref_cache[cache_key] = ref_val
+    ref_s = duration_ref_cache[cache_key]
+
+    if mtype == "电影":
+        if ref_s is not None:
+            if ref_s < _MOVIE_SHORT_REF_SECONDS:
+                return None
+            if dur_s < _MOVIE_MIN_SECONDS:
+                return {
+                    "duration_seconds": round(float(dur_s), 1),
+                    "reference_seconds": round(float(ref_s), 1),
+                    "threshold_seconds": _MOVIE_MIN_SECONDS,
+                }
+            return None
+        # Without confirmed movie runtime, only reject trailer-length clips (< 2 min) to avoid false positives on short films.
+        if dur_s < _MOVIE_UNKNOWN_REF_MIN_SECONDS:
+            return {
+                "duration_seconds": round(float(dur_s), 1),
+                "reference_seconds": None,
+                "threshold_seconds": _MOVIE_UNKNOWN_REF_MIN_SECONDS,
+            }
+        return None
+
+    if mtype == "电视剧":
+        if ref_s is not None:
+            if ref_s < _TV_REF_MIN_SECONDS:
+                return None
+            threshold = min(ref_s * _TV_TRUNCATED_RATIO, _TV_TRUNCATED_CAP_SECONDS)
+            if dur_s < threshold:
+                return {
+                    "duration_seconds": round(float(dur_s), 1),
+                    "reference_seconds": round(float(ref_s), 1),
+                    "threshold_seconds": round(float(threshold), 1),
+                }
+            return None
+        is_4k_hq = any(UHD_4K_RE.search(name) and _HIGH_BITRATE_HINT_RE.search(name) for name in name_candidates)
+        if is_4k_hq and dur_s < _TV_NEW_HQ_MIN_SECONDS:
+            return {
+                "duration_seconds": round(float(dur_s), 1),
+                "reference_seconds": None,
+                "threshold_seconds": _TV_NEW_HQ_MIN_SECONDS,
+            }
+    return None
+
+
 def _infer_units_and_type(name_candidates: list[str], relative: str, media: dict) -> tuple[str, tuple[tuple[int | None, int], ...]] | None:
     rel_parts = PurePosixPath(str(relative or "").replace("\\", "/")).parts[:-1]
     stem = normalize_media_stem_for_rules(name_candidates[0])
@@ -634,24 +810,69 @@ def _collect_recent_handoff_baselines(store, job, *, tupei: bool, mtype: str, me
     return units
 
 
-def evaluate_candidates(job, candidates, config, host, store, *, defer_locals=()) -> dict:
-    """Evaluate incoming video candidates against alive STRM library & recent handoffs."""
-    scorer = getattr(host, "score_media_candidate", None)
-    if not callable(scorer) or not candidates:
+def evaluate_candidates(job, candidates, config, host, store, *, defer_locals=(), stop=None) -> dict:
+    """Evaluate incoming video candidates for truncated-clip integrity and monotonic STRM quality."""
+    if not candidates:
         return {"mode": "allow", "details": [], "excluded_locals": set(), "excluded_entries": [], "message": "", "partial_message": ""}
+    scorer = getattr(host, "score_media_candidate", None)
+    prober = getattr(host, "probe_video_duration", None)
+    if not callable(prober):
+        prober = probe_video_duration
+    ref_lookup = getattr(host, "lookup_reference_duration", None)
     roots = _configured_strm_roots(config, host)
     tupei = is_tupei_route(config, job)
     recent_available = callable(getattr(store, "recent_handed_off", None))
-    if not roots and not recent_available:
-        return {"mode": "allow", "details": [], "excluded_locals": set(), "excluded_entries": [], "message": "", "partial_message": ""}
+    can_score = callable(scorer) and bool(roots or recent_available)
 
     origin_fn = getattr(host, "download_origin_timestamp", None)
     origin_ts = float(origin_fn(job)) if callable(origin_fn) else float(job.get("created") or time.time())
     existing_by_local = {e["local"]: e for e in job.get("files", []) if e.get("local")}
     job_media = job.get("media") or {}
     transfer_cache = {}
+    work_dir_cache = {}
     dir_cache = {}
     recent_cache = {}
+    duration_ref_cache = {}
+
+    def _get_work_dirs(media_source: str, media_id: str, mtype: str) -> list[Path]:
+        if not (roots and media_source and media_id):
+            return []
+        wkey = (_canonical_source(media_source), str(media_id), mtype)
+        if wkey not in work_dir_cache:
+            work_dir_cache[wkey] = locate_scoped_work_dirs(roots, media_source, media_id, tupei=tupei, mtype=mtype)
+        return work_dir_cache[wkey]
+
+    def _collect_baselines(media_source: str, media_id: str, mtype: str, merged_media: dict) -> dict:
+        work_dirs = _get_work_dirs(media_source, media_id, mtype)
+        if not merged_media.get("category") and not merged_media.get("media_category_id"):
+            for work_dir in work_dirs:
+                work_cat = _category_from_work_dir(work_dir, roots=roots)
+                if work_cat:
+                    merged_media["category"] = work_cat
+                    break
+        baseline_map = {}
+        for work_dir in work_dirs:
+            cache_key = (work_dir, mtype, merged_media.get("category") or "", merged_media.get("media_category_id") or "")
+            if cache_key not in dir_cache:
+                dir_cache[cache_key] = _collect_work_dir_baselines(work_dir, mtype, scorer, merged_media, roots=roots)
+            for uk, rows in dir_cache[cache_key].items():
+                baseline_map.setdefault(uk, []).extend(rows)
+        recent_key = (
+            _canonical_source(media_source),
+            str(media_id),
+            mtype,
+            tupei,
+            merged_media.get("category") or "",
+            merged_media.get("media_category_id") or "",
+        )
+        if recent_key not in recent_cache:
+            recent_cache[recent_key] = _collect_recent_handoff_baselines(
+                store, job, tupei=tupei, mtype=mtype, media_source=media_source,
+                media_id=media_id, scorer=scorer, default_ctx=merged_media,
+            )
+        for uk, rows in recent_cache[recent_key].items():
+            baseline_map.setdefault(uk, []).extend(rows)
+        return baseline_map
 
     video_items = []
     subtitle_items = []
@@ -671,6 +892,8 @@ def evaluate_candidates(job, candidates, config, host, store, *, defer_locals=()
     kept_videos = []
     details = []
     for candidate in video_items:
+        if stop is not None:
+            check_stop(stop)
         local = candidate["local"]
         relative = candidate.get("relative") or config.relative(local)
         source_path = str(candidate.get("source") or "")
@@ -686,46 +909,48 @@ def evaluate_candidates(job, candidates, config, host, store, *, defer_locals=()
             continue
         mtype, unit_keys = inferred
         media_source, media_id = _media_source_id(item_media, job_media, relative)
-        if not (media_source and media_id):
-            kept_videos.append(candidate)
-            continue
         if not merged_media.get("category"):
             rel_cat = _category_from_parts(PurePosixPath(relative.replace("\\", "/")).parts)
             if rel_cat:
                 merged_media["category"] = rel_cat
         merged_media["type"] = mtype
 
-        work_dirs = locate_scoped_work_dirs(roots, media_source, media_id, tupei=tupei, mtype=mtype) if roots else []
-        if not merged_media.get("category") and not merged_media.get("media_category_id"):
-            for work_dir in work_dirs:
-                work_cat = _category_from_work_dir(work_dir, roots=roots)
-                if work_cat:
-                    merged_media["category"] = work_cat
-                    break
-        baseline_map = {}
-        for work_dir in work_dirs:
-            cache_key = (work_dir, mtype, merged_media.get("category") or "", merged_media.get("media_category_id") or "")
-            if cache_key not in dir_cache:
-                dir_cache[cache_key] = _collect_work_dir_baselines(work_dir, mtype, scorer, merged_media, roots=roots)
-            for uk, rows in dir_cache[cache_key].items():
-                baseline_map.setdefault(uk, []).extend(rows)
-
-        recent_key = (
-            _canonical_source(media_source),
-            str(media_id),
-            mtype,
-            tupei,
-            merged_media.get("category") or "",
-            merged_media.get("media_category_id") or "",
+        trunc = _evaluate_truncated_duration(
+            local, name_candidates, mtype, unit_keys,
+            media_source, media_id, duration_ref_cache, prober, ref_lookup,
+            job=job,
         )
-        if recent_key not in recent_cache:
-            recent_cache[recent_key] = _collect_recent_handoff_baselines(
-                store, job, tupei=tupei, mtype=mtype, media_source=media_source,
-                media_id=media_id, scorer=scorer, default_ctx=merged_media,
-            )
-        for uk, rows in recent_cache[recent_key].items():
-            baseline_map.setdefault(uk, []).extend(rows)
+        if trunc is not None:
+            baseline_prios = {}
+            if can_score and media_source and media_id:
+                bmap = _collect_baselines(media_source, media_id, mtype, merged_media)
+                for uk in unit_keys:
+                    if bmap.get(uk):
+                        best_s = max(row[0] for row in bmap[uk])
+                        if best_s > 0:
+                            baseline_prios[str(uk[1])] = int(best_s)
+            detail = {
+                "local": local,
+                "relative": relative,
+                "media_source": _canonical_source(media_source) if media_source else "",
+                "media_id": str(media_id) if media_id else "",
+                "type": mtype,
+                "reason": "truncated_duration",
+                "duration_seconds": trunc["duration_seconds"],
+                "reference_seconds": trunc["reference_seconds"],
+                "threshold_seconds": trunc["threshold_seconds"],
+                "units": [[s, e] for s, e in unit_keys],
+                "baseline_priorities": baseline_prios,
+            }
+            details.append(detail)
+            superseded_videos.append((candidate, detail))
+            continue
 
+        if not can_score or not (media_source and media_id):
+            kept_videos.append(candidate)
+            continue
+
+        baseline_map = _collect_baselines(media_source, media_id, mtype, merged_media)
         if not all(uk in baseline_map and baseline_map[uk] for uk in unit_keys):
             kept_videos.append(candidate)
             continue
@@ -774,7 +999,21 @@ def evaluate_candidates(job, candidates, config, host, store, *, defer_locals=()
 
     first_detail = details[0]
     first_name = Path(first_detail["local"]).name
-    if first_detail["reason"] == "lower_priority":
+    if first_detail["reason"] == "truncated_duration":
+        dur_min = float(first_detail.get("duration_seconds") or 0) / 60.0
+        ref_sec = first_detail.get("reference_seconds")
+        if ref_sec:
+            summary_msg = (
+                f"检测到异常短片残片（实测 {dur_min:.1f} 分钟，远低于参考正片 {float(ref_sec) / 60.0:.1f} 分钟），"
+                f"已拦截交付：{first_name}"
+            )
+        else:
+            thr_min = float(first_detail.get("threshold_seconds") or 0) / 60.0
+            summary_msg = (
+                f"检测到异常短片残片（实测 {dur_min:.1f} 分钟 < 阈值 {thr_min:.1f} 分钟），"
+                f"已拦截交付：{first_name}"
+            )
+    elif first_detail["reason"] == "lower_priority":
         summary_msg = (
             f"媒体库已有更优版本（库内 {first_detail['library_score']} > 本批 {first_detail['incoming_score']}），"
             f"已跳过交付防止降级覆盖：{first_name}"
@@ -799,13 +1038,19 @@ def evaluate_candidates(job, candidates, config, host, store, *, defer_locals=()
         }
 
     defer_set = set(defer_locals)
-    # Only keep a video unpruned right now if it already touched cloud; deferred subtitles
-    # belonging strictly to pruned videos are excluded too (cloud quarantine runs before sync).
-    prunable_videos = [(c, d) for c, d in superseded_videos if c["local"] not in defer_set]
-    prunable_details = [d for (c, _), d in zip(superseded_videos, details) if c["local"] not in defer_set]
+    # Never defer a confirmed truncated clip (avoid wasting 24h instant/OSS uploads on poison);
+    # only quality-downgrade items that already touched cloud wait for pre-handoff quarantine.
+    prunable_videos = [
+        (c, d) for c, d in superseded_videos
+        if d.get("reason") == "truncated_duration" or c["local"] not in defer_set
+    ]
+    prunable_details = [d for _, d in prunable_videos]
     if not prunable_videos:
         return {"mode": "allow", "details": [], "excluded_locals": set(), "excluded_entries": [], "message": "", "partial_message": ""}
-    deferred_videos = [c for c, _ in superseded_videos if c["local"] in defer_set]
+    deferred_videos = [
+        c for c, d in superseded_videos
+        if d.get("reason") != "truncated_duration" and c["local"] in defer_set
+    ]
     kept_video_cands = [
         {"local": c["local"], "source": c.get("source") or c["local"], "history_id": c.get("history_id"), "media": c.get("media") or {}}
         for c in (kept_videos + deferred_videos)
@@ -821,10 +1066,22 @@ def evaluate_candidates(job, candidates, config, host, store, *, defer_locals=()
         if not subtitle_scope.matches(sub_cand, kept_video_cands):
             excluded_entries.append(_build_entry_for_cleanup(sub, config, existing_by_local, detail={"reason": "superseded_video_attachment"}))
     excluded_locals = {e["local"] for e in excluded_entries}
-    partial_msg = (
-        f"已防降级剔除 {len(prunable_videos)} 个低于媒体库或过期乱序剧集（共 {len(excluded_entries)} 个文件），"
-        f"继续交付其余 {len(kept_videos) + len(deferred_videos)} 个剧集"
-    )
+    trunc_count = sum(1 for d in prunable_details if d.get("reason") == "truncated_duration")
+    if trunc_count == len(prunable_videos):
+        partial_msg = (
+            f"已拦截剔除 {trunc_count} 个异常短片残片（共 {len(excluded_entries)} 个文件），"
+            f"继续交付其余 {len(kept_videos) + len(deferred_videos)} 个剧集"
+        )
+    elif trunc_count > 0:
+        partial_msg = (
+            f"已拦截剔除 {len(prunable_videos)} 个异常短片或低于媒体库剧集（含 {trunc_count} 个短片残片，共 {len(excluded_entries)} 个文件），"
+            f"继续交付其余 {len(kept_videos) + len(deferred_videos)} 个剧集"
+        )
+    else:
+        partial_msg = (
+            f"已防降级剔除 {len(prunable_videos)} 个低于媒体库或过期乱序剧集（共 {len(excluded_entries)} 个文件），"
+            f"继续交付其余 {len(kept_videos) + len(deferred_videos)} 个剧集"
+        )
     return {
         "mode": "partial",
         "details": prunable_details,

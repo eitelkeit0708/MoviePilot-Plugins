@@ -870,3 +870,610 @@ def test_t9_v211_namespace_isolation_category_propagation_fuse_resilience_and_mu
     saved_p = store.get(p_job["id"])
     assert "quarantine" not in saved_p["superseded_files"][0]
     assert "quarantine_pending" not in saved_p["superseded_files"][0]
+
+
+def test_t10_truncated_duration_blocks_trial_rips_notifies_and_rolls_back(modules, config_values, tmp_path):
+    config_values["cleanup_local"] = True
+    config = modules.domain.Config.parse(config_values)
+    store = modules.store.Store(tmp_path / "data")
+    strm_root = tmp_path / "strm"
+    (strm_root / "updatingshows/Anime/国漫").mkdir(parents=True)
+
+    durations: dict[str, float | None] = {}
+    ref_durations: dict[str, float | None] = {
+        "229192": 1355.0,  # 沧元图 22.6m
+        "300451": 2576.0,  # 疾风劲草 43m
+        "777001": 300.0,   # 泡面番 5m
+        "888001": 6600.0,  # 大片 110m
+        "777003": 240.0,   # 已知微电影 4m
+    }
+    rollbacks: list[tuple] = []
+
+    class DurationHost(FakeHost):
+        def probe_video_duration(self, path: Path) -> float | None:
+            return durations.get(str(path))
+
+        def lookup_reference_duration(self, media_source, media_id, mtype, season=None):
+            return ref_durations.get(str(media_id))
+
+        def rollback_subscription_episodes(self, media_source, media_id, mtype="电视剧", season=None, episodes=(), restore_priorities=None):
+            rollbacks.append((media_source, media_id, mtype, season, list(episodes), dict(restore_priorities or {})))
+            return True
+
+    # Case A: 沧元图 S01E107 (193.2s vs 1355s ref, zero local NFO)
+    seed_e107 = _write_media(tmp_path / "downloads/cang_e107.mkv", b"3-min-trial-clip")
+    org_e107 = Path(config.local_root) / "电视剧/国漫/沧元图 (2023) {tmdb-229192}/Season 1/沧元图.2023.S01E107.2160p.WEB-DL.H.265.HQ.AAC-ADWeb.mkv"
+    org_e107.parent.mkdir(parents=True, exist_ok=True)
+    os.link(seed_e107, org_e107)
+    durations[str(org_e107)] = 193.2
+    cands_a = [{
+        "local": str(org_e107), "source": str(seed_e107), "history_id": 901,
+        "media": {"title": "沧元图", "type": "电视剧", "category": "国漫", "seasons": "S01", "episodes": "E107",
+                  "media_source": "themoviedb", "media_id": "229192"},
+    }]
+    job_a = store.observe(
+        instance="SymediaBatchBridge", download_hash="1" * 40, downloader="qbit",
+        title="沧元图", history_id=901, routing=config.routing(), cleanup_local=True,
+        media=cands_a[0]["media"], handoff_layout="work",
+    )
+    cloud = FakeCloud()
+    host_a = DurationHost([strm_root], lambda _j: cands_a, cloud=cloud)
+    modules.engine.Engine(store, config, host_a, cloud, Event()).process(job_a)
+
+    saved_a = store.get(job_a["id"])
+    assert saved_a["state"] == "cancelled"
+    assert saved_a["completion_basis"] == "superseded_by_library"
+    assert host_a.upload_calls == 0
+    assert "异常短片残片" in saved_a["message"]
+    assert "已自动回退 1 条 MP 订阅" in saved_a["message"]
+    assert rollbacks == [("themoviedb", "229192", "电视剧", 1, [107], {})]
+
+    # Cancelled batch MUST still emit its per-file truncated_rejected alert notice without contradictory progress line!
+    notices = store.pending_notices()
+    assert len(notices) == 1
+    assert notices[0]["batch"] == job_a["id"]
+    assert notices[0]["scope"].startswith("truncated_rejected:")
+    assert "拦截异常短片残片" in notices[0]["title"]
+    assert "已自动回退 1 条 MP 订阅" in notices[0]["text"]
+    assert "文件：0/" not in notices[0]["text"]
+    assert "文件清单尚未核对完成" not in notices[0]["text"]
+
+    # SymediaBatchBridge._flush_notifications delivers truncated_rejected:* on cancelled batch
+    delivered = []
+    plugin_inst = modules.plugin.SymediaBatchBridge()
+    plugin_inst._notify = True
+    plugin_inst._runtime = modules.plugin.Runtime(config, host_a, cloud, Event(), store, (config,), True)
+    plugin_inst.post_message = lambda **kw: delivered.append(kw)
+    plugin_inst._flush_notifications()
+    assert len(delivered) == 1
+    assert "拦截异常短片残片" in delivered[0]["title"]
+    assert store.pending_notices() == []
+
+    modules.cleanup.cleanup(store, saved_a, config, Event())
+    assert not org_e107.exists()
+    assert seed_e107.exists()
+
+    # Case B+C: Partial batch — 疾风劲草 E09 (364.5s poisoned, library ALREADY has 1080p pri=70) + E10 (2394s healthy)
+    rollbacks.clear()
+    _write_strm(
+        strm_root / "updatingshows/TvShows/国产剧/疾风劲草 (2026) {tmdb-300451}/Season 1/疾风劲草.2026.S01E09.1080p.WEB-DL-ADWeb.strm",
+        "/remote/cloud/115/media/updatingshows/TvShows/国产剧/疾风劲草.E09.1080p.mkv",
+        mtime=time.time() - 3600,
+    )
+    jf_e09 = _write_media(Path(config.local_root) / "电视剧/国产剧/疾风劲草 (2026) {tmdb-300451}/Season 1/疾风劲草.2026.S01E09.2160p.WEB-DL.DV.H.265.HQ-ADWeb.mkv", b"e09-trial")
+    jf_e09_s = _write_media(Path(config.local_root) / "电视剧/国产剧/疾风劲草 (2026) {tmdb-300451}/Season 1/疾风劲草.2026.S01E09.2160p.WEB-DL.DV.H.265.HQ-ADWeb.chs.srt", b"s09")
+    jf_e10 = _write_media(Path(config.local_root) / "电视剧/国产剧/疾风劲草 (2026) {tmdb-300451}/Season 1/疾风劲草.2026.S01E10.2160p.WEB-DL.H.265-UBWEB.mkv", b"e10-full-low-bitrate")
+    jf_e10_s = _write_media(Path(config.local_root) / "电视剧/国产剧/疾风劲草 (2026) {tmdb-300451}/Season 1/疾风劲草.2026.S01E10.2160p.WEB-DL.H.265-UBWEB.chs.srt", b"s10")
+    durations[str(jf_e09)] = 364.5
+    durations[str(jf_e10)] = 2394.0
+    m_jf9 = {"title": "疾风劲草", "type": "电视剧", "seasons": "1", "episodes": "9", "media_source": "themoviedb", "media_id": "300451"}
+    m_jf10 = {"title": "疾风劲草", "type": "电视剧", "seasons": "1", "episodes": "10", "media_source": "themoviedb", "media_id": "300451"}
+    cands_bc = [
+        {"local": str(jf_e09), "history_id": 902, "media": m_jf9},
+        {"local": str(jf_e09_s), "history_id": 902, "media": m_jf9},
+        {"local": str(jf_e10), "history_id": 903, "media": m_jf10},
+        {"local": str(jf_e10_s), "history_id": 903, "media": m_jf10},
+    ]
+    job_bc = store.observe(
+        instance="SymediaBatchBridge", download_hash="2" * 40, downloader="qbit",
+        title="疾风劲草", history_id=902, routing=config.routing(), cleanup_local=True,
+        media=m_jf9, handoff_layout="work",
+    )
+    host_bc = DurationHost([strm_root], lambda _j: list(_j.get("owned_candidates") or cands_bc), cloud=cloud)
+    saved_bc = _run_until_settled(modules.engine.Engine(store, config, host_bc, cloud, Event()), store, job_bc["id"])
+    assert saved_bc["state"] == "handed_off"
+    # Baseline-preserving rollback passes restore_priorities={9: 70} instead of zeroing out healthy 1080p!
+    assert rollbacks == [("themoviedb", "300451", "电视剧", 1, [9], {9: 70})]
+    assert not cloud.exists("/115/Symedia待归档/疾风劲草 (2026) {tmdb-300451}/Season 1/疾风劲草.2026.S01E09.2160p.WEB-DL.DV.H.265.HQ-ADWeb.mkv")
+    assert cloud.exists("/115/Symedia待归档/疾风劲草 (2026) {tmdb-300451}/Season 1/疾风劲草.2026.S01E10.2160p.WEB-DL.H.265-UBWEB.mkv")
+
+    # Case D: Brand-new Ep1 2160p HQ (< 240s) with NO TMDB/Emby ref -> BLOCKED
+    new_hq = _write_media(Path(config.local_root) / "电视剧/国产剧/全新剧 (2026) {tmdb-777099}/Season 1/全新剧.2026.S01E01.2160p.WEB-DL.HQ.H.265-ADWeb.mkv", b"new-trial")
+    durations[str(new_hq)] = 180.0
+    dec_d = modules.quality_gate.evaluate_candidates(
+        {"id": "b-d", "media": {"type": "电视剧", "media_source": "themoviedb", "media_id": "777099"}},
+        [{"local": str(new_hq), "media": {"type": "电视剧", "media_source": "themoviedb", "media_id": "777099"}}],
+        config, DurationHost([strm_root], lambda _j: []), store,
+    )
+    assert dec_d["mode"] == "full"
+    assert dec_d["details"][0]["reason"] == "truncated_duration"
+
+    # Case E: Legitimate 5-min short anime (ref 300s < 720s) -> ALLOWED (zero false positives)
+    short_ep4 = _write_media(Path(config.local_root) / "电视剧/国漫/泡面番 (2026) {tmdb-777001}/Season 1/泡面番.2026.S01E04.2160p.WEB-DL.HQ.H.265-ADWeb.mkv", b"short-ok")
+    durations[str(short_ep4)] = 220.0
+    dec_e = modules.quality_gate.evaluate_candidates(
+        {"id": "b-e", "media": {"type": "电视剧", "media_source": "themoviedb", "media_id": "777001"}},
+        [{"local": str(short_ep4), "media": {"type": "电视剧", "media_source": "themoviedb", "media_id": "777001"}}],
+        config, DurationHost([strm_root], lambda _j: []), store,
+    )
+    assert dec_e["mode"] == "allow"
+
+    # Case F: ffprobe unavailable (None) -> fail-open ALLOWED
+    unreadable = _write_media(Path(config.local_root) / "电视剧/国漫/沧元图 (2023) {tmdb-229192}/Season 1/沧元图.2023.S01E108.2160p.WEB-DL.HQ-ADWeb.mkv", b"x")
+    durations[str(unreadable)] = None
+    dec_f = modules.quality_gate.evaluate_candidates(
+        {"id": "b-f", "media": {"type": "电视剧", "media_source": "themoviedb", "media_id": "229192"}},
+        [{"local": str(unreadable), "media": {"type": "电视剧", "media_source": "themoviedb", "media_id": "229192"}}],
+        config, DurationHost([strm_root], lambda _j: []), store,
+    )
+    assert dec_f["mode"] == "allow"
+
+    # Case G: Movie with confirmed 110m ref -> 180s blocked; known short film (240s ref) -> 230s allowed;
+    # unknown movie ref (TMDB down) -> 210s short film fail-open ALLOWED, while 90s trailer (<120s) BLOCKED!
+    movie_tr = _write_media(Path(config.local_root) / "电影/华语电影/大片 (2026) {tmdb-888001}/大片.2026.2160p.WEB-DL.HQ-ADWeb.mkv", b"trailer")
+    durations[str(movie_tr)] = 180.0
+    assert modules.quality_gate.evaluate_candidates(
+        {"id": "b-g1", "media": {"type": "电影", "media_source": "themoviedb", "media_id": "888001"}},
+        [{"local": str(movie_tr), "media": {"type": "电影", "media_source": "themoviedb", "media_id": "888001"}}],
+        config, DurationHost([strm_root], lambda _j: []), store,
+    )["mode"] == "full"
+
+    movie_short = _write_media(Path(config.local_root) / "电影/华语电影/微电影 (2026) {tmdb-777003}/微电影.2026.2160p.WEB-DL.mkv", b"shortfilm")
+    durations[str(movie_short)] = 230.0
+    assert modules.quality_gate.evaluate_candidates(
+        {"id": "b-g2", "media": {"type": "电影", "media_source": "themoviedb", "media_id": "777003"}},
+        [{"local": str(movie_short), "media": {"type": "电影", "media_source": "themoviedb", "media_id": "777003"}}],
+        config, DurationHost([strm_root], lambda _j: []), store,
+    )["mode"] == "allow"
+
+    movie_unk_short = _write_media(Path(config.local_root) / "电影/华语电影/未知短片 (2026) {tmdb-999001}/未知短片.2026.2160p.mkv", b"unkshort")
+    durations[str(movie_unk_short)] = 210.0
+    assert modules.quality_gate.evaluate_candidates(
+        {"id": "b-g3", "media": {"type": "电影", "media_source": "themoviedb", "media_id": "999001"}},
+        [{"local": str(movie_unk_short), "media": {"type": "电影", "media_source": "themoviedb", "media_id": "999001"}}],
+        config, DurationHost([strm_root], lambda _j: []), store,
+    )["mode"] == "allow"
+
+    movie_unk_tr = _write_media(Path(config.local_root) / "电影/华语电影/未知预告 (2026) {tmdb-999002}/未知预告.2026.2160p.mkv", b"unktr")
+    durations[str(movie_unk_tr)] = 90.0
+    assert modules.quality_gate.evaluate_candidates(
+        {"id": "b-g4", "media": {"type": "电影", "media_source": "themoviedb", "media_id": "999002"}},
+        [{"local": str(movie_unk_tr), "media": {"type": "电影", "media_source": "themoviedb", "media_id": "999002"}}],
+        config, DurationHost([strm_root], lambda _j: []), store,
+    )["mode"] == "full"
+
+
+def test_t11_host_subscription_rollback_invariants(modules, config_values, monkeypatch):
+    import sys
+    import types
+    from contextlib import contextmanager
+    from dataclasses import dataclass
+    from enum import Enum
+
+    config = modules.domain.Config.parse(config_values)
+
+    class FakeMediaType(Enum):
+        MOVIE = "电影"
+        TV = "电视剧"
+
+    class FakeMediaSource(str, Enum):
+        TMDB = "themoviedb"
+        Douban = "douban"
+
+    monkeypatch.setattr(sys.modules["app.schemas.types"], "MediaType", FakeMediaType, raising=False)
+    monkeypatch.setattr(sys.modules["app.schemas.types"], "MediaSource", FakeMediaSource, raising=False)
+
+    @dataclass
+    class FakeQuerySub:
+        id: int
+
+    @dataclass
+    class FakeContractSub:
+        id: int
+        type: str
+        best_version: int
+        best_version_full: int
+        current_priority: int
+        episode_priority: dict
+        note: list
+        start_episode: int
+        total_episode: int
+        lack_episode: int
+        state: str = "R"
+        episode_group: str | None = None
+
+        def to_dict(self):
+            return {
+                "id": self.id, "type": self.type, "state": self.state, "episode_group": self.episode_group,
+                "best_version": self.best_version, "best_version_full": self.best_version_full,
+                "current_priority": self.current_priority, "episode_priority": dict(self.episode_priority or {}),
+                "note": list(self.note or []), "start_episode": self.start_episode,
+                "total_episode": self.total_episode, "lack_episode": self.lack_episode,
+            }
+
+    sub_wash = FakeContractSub(
+        id=1044, type="电视剧", best_version=1, best_version_full=0, current_priority=77,
+        episode_priority={"8": 97, "9": 97, "10": 77}, note=[8, 9, 10],
+        start_episode=8, total_episode=10, lack_episode=0,
+    )
+    sub_empty_prio = FakeContractSub(
+        id=1045, type="电视剧", best_version=1, best_version_full=0, current_priority=97,
+        episode_priority={}, note=[9], start_episode=1, total_episode=12, lack_episode=0,
+    )
+    sub_full_wash = FakeContractSub(
+        id=1046, type="电视剧", best_version=1, best_version_full=1, current_priority=97,
+        episode_priority={"9": 97}, note=[1, 2], start_episode=1, total_episode=12, lack_episode=10,
+    )
+    sub_ep_group = FakeContractSub(
+        id=1047, type="电视剧", best_version=1, best_version_full=0, current_priority=97,
+        episode_priority={"9": 97}, note=[9], start_episode=1, total_episode=12, lack_episode=0,
+        episode_group="grp-custom",
+    )
+    sub_plain = FakeContractSub(
+        id=682, type="电视剧", best_version=0, best_version_full=0, current_priority=0,
+        episode_priority={"106": 81, "107": 81}, note=[105, 106, 107],
+        start_episode=93, total_episode=120, lack_episode=14,
+    )
+    sub_movie = FakeContractSub(
+        id=900, type="电影", best_version=1, best_version_full=0, current_priority=97,
+        episode_priority={}, note=[], start_episode=1, total_episode=1, lack_episode=0,
+    )
+
+    applied: list[tuple] = []
+    subs_by_key = {
+        ("300451", 1): [FakeQuerySub(id=1044)],
+        ("300452", 1): [FakeQuerySub(id=1045)],
+        ("300453", 1): [FakeQuerySub(id=1046)],
+        ("300454", 1): [FakeQuerySub(id=1047)],
+        ("229192", 1): [FakeQuerySub(id=682)],
+        ("888001", None): [FakeQuerySub(id=900)],
+    }
+    contracts_by_id = {s.id: s for s in (sub_wash, sub_empty_prio, sub_full_wash, sub_ep_group, sub_plain, sub_movie)}
+
+    class FakeCommand:
+        def get_accessible(self, sub_id, _actor):
+            return contracts_by_id.get(sub_id)
+
+        def update(self, sub_id, payload, actor, existing=None, scene="", rebase=None):
+            assert existing is not None and callable(getattr(existing, "to_dict", None))
+            _ = existing.to_dict()
+            final = rebase(existing) if callable(rebase) else payload
+            applied.append((sub_id, final, actor.name, actor.is_superuser, scene))
+            return types.SimpleNamespace(snapshot=existing)
+
+    class FakeSubscribeChain:
+        @contextmanager
+        def sync_subscription_mutation_scope(self):
+            yield FakeCommand()
+
+    fake_mut = types.ModuleType("app.application.subscription.mutation")
+    fake_mut.SubscriptionActor = lambda name, is_superuser: types.SimpleNamespace(name=name, is_superuser=is_superuser)
+    fake_prio = types.ModuleType("app.application.subscription.priority")
+    fake_prio.get_episode_priority = lambda row: dict(row.episode_priority or {})
+    fake_prio.prepare_subscribe_progress_fields = lambda row: {
+        "current_priority": min(row.episode_priority.values()) if row.episode_priority else 0,
+        "lack_episode": sum(1 for v in row.episode_priority.values() if not v),
+    }
+    fake_sc_mod = types.ModuleType("app.chain.subscribe")
+    fake_sc_mod.SubscribeChain = FakeSubscribeChain
+    fake_q_mod = types.ModuleType("app.sdk.queries")
+    fake_q_mod.list_subscriptions = lambda filters, page=None: types.SimpleNamespace(
+        items=subs_by_key.get((filters.get("media_id"), filters.get("season")), [])
+    )
+
+    monkeypatch.setitem(sys.modules, "app.application.subscription.mutation", fake_mut)
+    monkeypatch.setitem(sys.modules, "app.application.subscription.priority", fake_prio)
+    monkeypatch.setitem(sys.modules, "app.chain.subscribe", fake_sc_mod)
+    monkeypatch.setitem(sys.modules, "app.sdk.queries", fake_q_mod)
+
+    mp_host = modules.host.MPHost(config, chain=object(), extensions=(".mkv", ".strm"))
+
+    # 1. Baseline-preserving rollback: library already has 1080p (pri=70) -> restores ep 9 to 70 & keeps 9 in note!
+    assert mp_host.rollback_subscription_episodes("themoviedb", "300451", "电视剧", 1, [9], restore_priorities={9: 70}) is True
+    assert applied[-1][1] == {"note": [8, 9, 10], "episode_priority": {"8": 97, "9": 70, "10": 77}, "current_priority": 70, "lack_episode": 0}
+
+    # 2. Empty episode_priority dict explicitly writes "9": 0 so progress cannot inherit stale current_priority!
+    assert mp_host.rollback_subscription_episodes("themoviedb", "300452", "电视剧", 1, [9]) is True
+    assert applied[-1][1] == {"note": [], "episode_priority": {"9": 0}, "current_priority": 0, "lack_episode": 1}
+
+    # 3. best_version_full=1 pops episode_priority key, includes it in patch, and does NOT inflate lack_episode when ep wasn't in note!
+    assert mp_host.rollback_subscription_episodes("themoviedb", "300453", "电视剧", 1, [9]) is True
+    assert applied[-1][1] == {"note": [1, 2], "episode_priority": {}, "current_priority": 0, "lack_episode": 10}
+
+    # 4. episode_group subscription is skipped (never mutates mismatched episode numbers)
+    assert mp_host.rollback_subscription_episodes("themoviedb", "300454", "电视剧", 1, [9]) is False
+
+    # 5. Out-of-range episode (E99 > total 120? No, E125 > 120) is ignored; E107 on best_version=0 updates note & lack_episode
+    assert mp_host.rollback_subscription_episodes("themoviedb", "229192", "电视剧", 1, [125]) is False
+    assert mp_host.rollback_subscription_episodes("themoviedb", "229192", "电视剧", 1, [107]) is True
+    assert applied[-1][1] == {"note": [105, 106], "episode_priority": {"106": 81}, "lack_episode": 15}
+
+    # 6. Movie best_version=1 with healthy baseline pri=65 restores 65 (not 0)
+    assert mp_host.rollback_subscription_episodes("themoviedb", "888001", "电影", None, (), restore_priorities={0: 65}) is True
+    assert applied[-1][1] == {"current_priority": 65}
+    assert all(row[2] == "SymediaBatchBridge" and row[3] is True for row in applied)
+
+
+def test_t12_tmdb_first_emby_season0_skip_backoff_and_shared_rule_cache(modules, config_values, tmp_path, monkeypatch):
+    import sys
+    import types
+    from enum import Enum
+
+    config = modules.domain.Config.parse(config_values)
+    store = modules.store.Store(tmp_path / "data")
+    strm_root = tmp_path / "strm"
+    _write_strm(
+        strm_root / "updatingshows/TvShows/国产剧/云初令 (2026) {tmdb-310818}/Season 1/云初令.2026.S01E01.2160p-HHWEB.strm",
+        "/remote/cloud/115/media/updatingshows/TvShows/国产剧/云初令.E01.mkv",
+    )
+
+    lookup_calls = []
+    durations = {}
+
+    class FastPathHost(FakeHost):
+        def probe_video_duration(self, path: Path) -> float | None:
+            return durations.get(str(path))
+
+        def lookup_reference_duration(self, media_source, media_id, mtype, season=None):
+            lookup_calls.append((media_source, media_id, mtype, season))
+            return {"310818": 2694.0}.get(str(media_id))
+
+    # 1. Normal 45-min episode -> short-circuits with ZERO TMDB/Emby lookups!
+    ok_ep = _write_media(Path(config.local_root) / "电视剧/国产剧/云初令 (2026) {tmdb-310818}/Season 1/云初令.2026.S01E08.1080p.WEB-DL-ADWeb.mkv", b"full-45m")
+    durations[str(ok_ep)] = 2680.0
+    dec_ok = modules.quality_gate.evaluate_candidates(
+        {"id": "z1", "media": {"type": "电视剧", "media_source": "themoviedb", "media_id": "310818"}},
+        [{"local": str(ok_ep), "media": {"type": "电视剧", "media_source": "themoviedb", "media_id": "310818"}}],
+        config, FastPathHost([strm_root], lambda _j: []), store,
+    )
+    assert dec_ok["mode"] == "allow"
+    assert lookup_calls == []
+
+    # 2. Direct test of MPHost.lookup_reference_duration: TMDB-first -> Emby fallback skipping Season 0 PVs -> backoff on error
+    class FakeMediaType(Enum):
+        MOVIE = "电影"
+        TV = "电视剧"
+
+    class FakeResp:
+        def __init__(self, payload, status=200):
+            self.status_code = status
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+        def close(self):
+            pass
+
+    emby_calls = []
+    tmdb_calls = []
+    emby_down = [False]
+
+    class FakeEmby:
+        def get_data(self, url):
+            emby_calls.append(url)
+            if emby_down[0]:
+                return None
+            if "tmdb.500001" in url:
+                return FakeResp({"Items": [{"Id": "S500001", "RunTimeTicks": None}]})
+            if "/Shows/S500001/Episodes" in url:
+                if "Season=2" in url:
+                    return FakeResp({"Items": []})
+                # Fallback all-episodes returns 3x Season 0 (120s PVs!) FIRST + 2x Season 1 (1400s real eps)!
+                return FakeResp({"Items": [
+                    {"ParentIndexNumber": 0, "RunTimeTicks": int(120 * 1e7)},
+                    {"ParentIndexNumber": 0, "RunTimeTicks": int(115 * 1e7)},
+                    {"ParentIndexNumber": 0, "RunTimeTicks": int(130 * 1e7)},
+                    {"ParentIndexNumber": 1, "RunTimeTicks": int(1380 * 1e7)},
+                    {"ParentIndexNumber": 1, "RunTimeTicks": int(1420 * 1e7)},
+                ]})
+            return FakeResp({"Items": []})
+
+    class FakeTmdbChain:
+        def tmdb_episodes(self, tmdbid, season):
+            tmdb_calls.append(("ep", tmdbid, season))
+            if tmdbid == 400001:
+                return [types.SimpleNamespace(runtime=45), types.SimpleNamespace(runtime=44)]
+            return []
+
+        def tmdb_info(self, tmdbid, mtype):
+            tmdb_calls.append(("info", tmdbid, mtype))
+            return {}
+
+    fake_svc_mod = types.ModuleType("app.sdk.services")
+    fake_svc_mod.MediaServerHelper = lambda: types.SimpleNamespace(
+        get_services=lambda type_filter=None: {"emby": types.SimpleNamespace(instance=FakeEmby())}
+    )
+    fake_tmdb_mod = types.ModuleType("app.chain.tmdb")
+    fake_tmdb_mod.TmdbChain = FakeTmdbChain
+    monkeypatch.setitem(sys.modules, "app.sdk.services", fake_svc_mod)
+    monkeypatch.setitem(sys.modules, "app.chain.tmdb", fake_tmdb_mod)
+    monkeypatch.setattr(sys.modules["app.schemas.types"], "MediaType", FakeMediaType, raising=False)
+
+    mp_host = modules.host.MPHost(config, chain=object(), extensions=(".mkv", ".strm"))
+    # TMDB hit -> returns TMDB median (2700s), does NOT call Emby, and caches!
+    assert mp_host.lookup_reference_duration("themoviedb", "400001", "电视剧", 1) == 2700.0
+    assert emby_calls == []
+    tmdb_count_first = len(tmdb_calls)
+    assert mp_host.lookup_reference_duration("themoviedb", "400001", "电视剧", 1) == 2700.0
+    assert len(tmdb_calls) == tmdb_count_first
+
+    # TMDB empty -> Emby fallback MUST skip ParentIndexNumber=0 PVs and return 1420s (NOT 120s)!
+    assert mp_host.lookup_reference_duration("themoviedb", "500001", "电视剧", 2) == 1420.0
+
+    # Emby transport failure triggers 300s backoff so subsequent distinct lookups skip dead Emby immediately
+    emby_down[0] = True
+    assert mp_host.lookup_reference_duration("themoviedb", "500002", "电视剧", 1) is None
+    calls_after_fail = len(emby_calls)
+    assert mp_host.lookup_reference_duration("themoviedb", "500003", "电视剧", 1) is None
+    assert len(emby_calls) == calls_after_fail
+
+    # 3. MPHost._rule_cache is shared across for_config() shallow copies!
+    sc_inits = []
+
+    class CountingSubscribeChain:
+        def __init__(self):
+            sc_inits.append(1)
+            self.systemconfig = types.SimpleNamespace(get=lambda _k: ["国产剧", "前置过滤"])
+
+    fake_sc_mod = types.ModuleType("app.chain.subscribe")
+    fake_sc_mod.SubscribeChain = CountingSubscribeChain
+    fake_cfg_mod = types.ModuleType("app.application.configuration")
+    fake_cfg_mod.get_configured_system_config = lambda: None
+    monkeypatch.setitem(sys.modules, "app.chain.subscribe", fake_sc_mod)
+    monkeypatch.setitem(sys.modules, "app.application.configuration", fake_cfg_mod)
+    monkeypatch.setattr(sys.modules["app.schemas.types"], "SystemConfigKey", types.SimpleNamespace(
+        BestVersionFilterRuleGroups="BestVersionFilterRuleGroups",
+        SubscribeFilterRuleGroups="SubscribeFilterRuleGroups",
+    ), raising=False)
+
+    h1 = mp_host.for_config(config)
+    h2 = mp_host.for_config(config)
+    _, g1 = h1._scoring_context()
+    _, g2 = h2._scoring_context()
+    assert g1 == ["国产剧"] and g2 == ["国产剧"]
+    assert len(sc_inits) == 1
+
+
+def test_t13_circuit_breaker_caching_immediate_partial_cleanup_and_defer_override(modules, config_values, tmp_path, monkeypatch):
+    config_values["cleanup_local"] = True
+    config = modules.domain.Config.parse(config_values)
+    store = modules.store.Store(tmp_path / "data")
+    strm_root = tmp_path / "strm"
+    _write_strm(
+        strm_root / "updatingshows/TvShows/国产剧/缓存剧 (2026) {tmdb-660001}/Season 1/缓存剧.2026.S01E01.1080p-ADWeb.strm",
+        "/remote/cloud/115/media/updatingshows/TvShows/国产剧/缓存剧.E01.mkv",
+    )
+
+    probe_counts: dict[str, int] = {}
+    durations: dict[str, float] = {}
+    rollbacks: list[tuple] = []
+
+    class InstrumentedHost(FakeHost):
+        def probe_video_duration(self, path: Path) -> float | None:
+            key = str(path)
+            probe_counts[key] = probe_counts.get(key, 0) + 1
+            return durations.get(key)
+
+        def lookup_reference_duration(self, media_source, media_id, mtype, season=None):
+            return 2500.0
+
+        def rollback_subscription_episodes(self, media_source, media_id, mtype="电视剧", season=None, episodes=(), restore_priorities=None):
+            rollbacks.append((media_source, media_id, season, list(episodes)))
+            return True
+
+    # 1. Per-file signature ffprobe cache + per-work work_dirs cache across multi-ep ticks!
+    locate_calls = []
+    orig_locate = modules.quality_gate.locate_scoped_work_dirs
+
+    def counting_locate(*args, **kwargs):
+        locate_calls.append(args[1:3])
+        return orig_locate(*args, **kwargs)
+
+    monkeypatch.setattr(modules.quality_gate, "locate_scoped_work_dirs", counting_locate)
+
+    eps = []
+    cands = []
+    for idx in range(2, 6):
+        p = _write_media(
+            Path(config.local_root) / f"电视剧/国产剧/缓存剧 (2026) {{tmdb-660001}}/Season 1/缓存剧.2026.S01E0{idx}.2160p-ADWeb.mkv",
+            f"ep-{idx}".encode(),
+        )
+        durations[str(p)] = 2500.0
+        eps.append(p)
+        cands.append({"local": str(p), "history_id": 800 + idx,
+                      "media": {"title": "缓存剧", "type": "电视剧", "seasons": "1", "episodes": str(idx),
+                                "media_source": "themoviedb", "media_id": "660001"}})
+
+    job_cache = {"id": "cache-job", "media": cands[0]["media"]}
+    host_c = InstrumentedHost([strm_root], lambda _j: cands)
+    # Run 3 ticks on the same 4-episode batch -> each file probed ONCE total, work_dirs scanned ONCE per tick!
+    for _ in range(3):
+        dec = modules.quality_gate.evaluate_candidates(job_cache, cands, config, host_c, store)
+        assert dec["mode"] == "allow"
+    assert all(probe_counts[str(p)] == 1 for p in eps)
+    assert len(locate_calls) == 3
+
+    # 2. 24h Rollback Circuit Breaker across 2 distinct mirror batches for the SAME episode!
+    cloud = FakeCloud()
+    p_m1 = _write_media(Path(config.local_root) / "电视剧/国产剧/毒源剧 (2026) {tmdb-660002}/Season 1/毒源剧.2026.S01E09.2160p.HQ-ADWeb.mkv", b"mirror-1")
+    durations[str(p_m1)] = 360.0
+    m_m = {"title": "毒源剧", "type": "电视剧", "seasons": "1", "episodes": "9", "media_source": "themoviedb", "media_id": "660002"}
+    j1 = store.observe(instance="SymediaBatchBridge", download_hash="a" * 40, downloader="qbit",
+                       title="毒源剧", history_id=951, routing=config.routing(), cleanup_local=True, media=m_m, handoff_layout="work")
+    h1 = InstrumentedHost([strm_root], lambda _j: [{"local": str(p_m1), "history_id": 951, "media": m_m}], cloud=cloud)
+    modules.engine.Engine(store, config, h1, cloud, Event()).process(j1)
+    assert len(rollbacks) == 1
+
+    # 2nd batch (different mirror torrent hash) for SAME E09 within 24h -> circuit open, NO 2nd rollback!
+    p_m2 = _write_media(Path(config.local_root) / "电视剧/国产剧/毒源剧 (2026) {tmdb-660002}/Season 1/毒源剧.2026.S01E09.2160p.HQ-Mirror.mkv", b"mirror-2")
+    durations[str(p_m2)] = 360.0
+    j2 = store.observe(instance="SymediaBatchBridge", download_hash="b" * 40, downloader="qbit",
+                       title="毒源剧", history_id=952, routing=config.routing(), cleanup_local=True, media=m_m, handoff_layout="work")
+    h2 = InstrumentedHost([strm_root], lambda _j: [{"local": str(p_m2), "history_id": 952, "media": m_m}], cloud=cloud)
+    modules.engine.Engine(store, config, h2, cloud, Event()).process(j2)
+    assert len(rollbacks) == 1
+    assert store.get(j2["id"])["state"] == "cancelled"
+    assert "已触发熔断停止自动回退" in store.get(j2["id"])["message"]
+
+    # 3. Never defer truncated_duration via defer_locals + per-file notice scope + immediate partial cleanup & inode replacement!
+    p_bad1 = _write_media(Path(config.local_root) / "电视剧/国产剧/混包剧 (2026) {tmdb-660003}/Season 1/混包剧.2026.S01E01.2160p-ADWeb.mkv", b"bad1")
+    p_bad2 = _write_media(Path(config.local_root) / "电视剧/国产剧/混包剧 (2026) {tmdb-660003}/Season 1/混包剧.2026.S01E02.2160p-ADWeb.mkv", b"bad2")
+    p_good = _write_media(Path(config.local_root) / "电视剧/国产剧/混包剧 (2026) {tmdb-660003}/Season 1/混包剧.2026.S01E03.2160p-ADWeb.mkv", b"good")
+    durations[str(p_bad1)] = 300.0
+    durations[str(p_bad2)] = 300.0
+    durations[str(p_good)] = 2500.0
+    m3 = {"title": "混包剧", "type": "电视剧", "seasons": "1", "media_source": "themoviedb", "media_id": "660003"}
+    c_pack = [
+        {"local": str(p_bad1), "history_id": 961, "media": {**m3, "episodes": "1"}},
+        {"local": str(p_good), "history_id": 963, "media": {**m3, "episodes": "3"}},
+    ]
+    # Even when p_bad1 is in defer_locals (already touched cloud), truncated_duration is NOT deferred!
+    dec_nod = modules.quality_gate.evaluate_candidates(
+        {"id": "nod", "media": m3}, c_pack, config, InstrumentedHost([strm_root], lambda _j: c_pack),
+        store, defer_locals={str(p_bad1)},
+    )
+    assert dec_nod["mode"] == "partial"
+    assert str(p_bad1) in dec_nod["excluded_locals"]
+
+    # Immediate partial cleanup while batch is still active (waiting_instant) + inode-replaced tolerance!
+    j_part = store.observe(instance="SymediaBatchBridge", download_hash="c" * 40, downloader="qbit",
+                           title="混包剧", history_id=961, routing=config.routing(), cleanup_local=True, media=m3, handoff_layout="work")
+    h_part = InstrumentedHost([strm_root], lambda _j: list(_j.get("owned_candidates") or c_pack), cloud=cloud, instant_hits=False)
+    eng_part = modules.engine.Engine(store, config, h_part, cloud, Event())
+    eng_part.process(j_part)
+    saved_part = store.get(j_part["id"])
+    assert saved_part["state"] not in ("handed_off", "cancelled")
+    assert any(j["id"] == j_part["id"] for j in store.cleanup_jobs())
+
+    # Simulate fresh full E01 overwriting p_bad1 (new inode!) BEFORE cleanup runs -> cleanup preserves new file & zero error!
+    p_bad1.unlink()
+    _write_media(p_bad1, b"brand-new-full-episode-replacement")
+    modules.cleanup.cleanup(store, saved_part, config, Event())
+    reloaded = store.get(j_part["id"])
+    assert p_bad1.read_bytes() == b"brand-new-full-episode-replacement"
+    assert reloaded["superseded_files"][0]["local_removed"] is True
+    assert not reloaded.get("cleanup_error")
+    assert not reloaded.get("cleanup_done")
+
+    # 2nd truncated clip discovered later in the same batch emits a 2nd distinct notice (per-file scope)!
+    dec_second = modules.quality_gate.evaluate_candidates(
+        reloaded,
+        [{"local": str(p_bad2), "history_id": 962, "media": {**m3, "episodes": "2"}},
+         {"local": str(p_good), "history_id": 963, "media": {**m3, "episodes": "3"}}],
+        config, h_part, store,
+    )
+    eng_part._commit_partial_superseded(reloaded, dec_second, f"/115/MP暂存/{j_part['id']}", set())
+    part_notices = [n for n in store.pending_notices() if n["batch"] == j_part["id"]]
+    assert len(part_notices) == 2
+    assert part_notices[0]["scope"] != part_notices[1]["scope"]

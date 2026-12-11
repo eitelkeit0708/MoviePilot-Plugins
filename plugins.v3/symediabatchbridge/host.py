@@ -4,6 +4,7 @@ from pathlib import Path, PurePosixPath
 from copy import copy
 from contextlib import contextmanager
 from datetime import datetime
+from threading import Lock
 from zoneinfo import ZoneInfo
 import json
 import time
@@ -156,7 +157,10 @@ class MPHost:
         self.stop = None
         self._instant_checkpoint = None
         self.strm_roots = None
-        self._rule_cache = None
+        self._cache_lock = Lock()
+        self._rule_cache = {"expires": 0.0, "chain": None, "groups": []}
+        self._ref_duration_cache = {}
+        self._emby_backoff = {}
 
     def bind_cooldown(self, cooldown, stop):
         self.cooldown, self.stop = cooldown, stop
@@ -666,10 +670,10 @@ class MPHost:
         return min(candidates) if candidates else time.time()
 
     def _scoring_context(self):
-        now = time.time()
-        cached = self._rule_cache
-        if cached and cached[0] > now:
-            return cached[1], cached[2]
+        now = time.monotonic()
+        with self._cache_lock:
+            if self._rule_cache["expires"] > now and self._rule_cache["chain"] is not None:
+                return self._rule_cache["chain"], list(self._rule_cache["groups"])
         from app.application.configuration import get_configured_system_config
         from app.chain.subscribe import SubscribeChain
         from app.schemas.types import SystemConfigKey
@@ -680,8 +684,11 @@ class MPHost:
         fallback_key = getattr(SystemConfigKey, "SubscribeFilterRuleGroups", "SubscribeFilterRuleGroups")
         groups = (cfg.get(key) or cfg.get(fallback_key)) if cfg is not None else None
         ranking_groups = [str(g) for g in (groups or ()) if g and "前置" not in str(g)]
-        self._rule_cache = (now + 60.0, subscribe_chain, ranking_groups)
-        return subscribe_chain, ranking_groups
+        with self._cache_lock:
+            self._rule_cache["expires"] = now + 60.0
+            self._rule_cache["chain"] = subscribe_chain
+            self._rule_cache["groups"] = ranking_groups
+        return subscribe_chain, list(ranking_groups)
 
     @staticmethod
     def _build_scoring_media(media_context: dict, mtype, MediaType):
@@ -796,3 +803,425 @@ class MPHost:
             return 1
         except Exception:
             return None
+
+    def _query_emby_reference_duration(self, media_source: str, media_id: str, mtype: str, season: int | None) -> float | None:
+        if str(media_source or "").strip().casefold() not in ("tmdb", "tmdbid", "themoviedb"):
+            return None
+        try:
+            from app.sdk.services import MediaServerHelper
+
+            services = MediaServerHelper().get_services(type_filter="emby") or {}
+        except Exception:
+            return None
+
+        def _get_json(inst, url: str) -> tuple[dict | None, bool]:
+            """Return (json_body, transport_ok). Uses short 5s timeout when host/apikey are present."""
+            resp = None
+            try:
+                host_base = getattr(inst, "_host", None)
+                api_key = getattr(inst, "_apikey", None)
+                if host_base and api_key:
+                    from app.sdk.network import RequestUtils
+
+                    resolved = url.replace("[HOST]", str(host_base)).replace("[APIKEY]", str(api_key))
+                    resp = RequestUtils(content_type="application/json", timeout=5).get_res(url=resolved)
+                else:
+                    resp = inst.get_data(url)
+                if resp is None:
+                    return None, False
+                if getattr(resp, "status_code", 0) == 200:
+                    return resp.json(), True
+                return None, True
+            except Exception:
+                return None, False
+            finally:
+                if resp is not None and callable(getattr(resp, "close", None)):
+                    try:
+                        resp.close()
+                    except Exception:
+                        pass
+
+        ep_durs: list[float] = []
+        series_durs: list[float] = []
+        movie_durs: list[float] = []
+        item_type = "Movie" if mtype == "电影" else "Series"
+        now = time.monotonic()
+
+        for svc_key, svc in services.items():
+            inst = getattr(svc, "instance", None)
+            if inst is None or not callable(getattr(inst, "get_data", None)):
+                continue
+            backoff_key = str(svc_key or id(inst))
+            with self._cache_lock:
+                if self._emby_backoff.get(backoff_key, 0.0) > now:
+                    continue
+            data, ok = _get_json(
+                inst,
+                f"[HOST]emby/Items?api_key=[APIKEY]&AnyProviderIdEquals=tmdb.{media_id}"
+                f"&Recursive=true&IncludeItemTypes={item_type}&Fields=RunTimeTicks&Limit=5",
+            )
+            if not ok:
+                with self._cache_lock:
+                    self._emby_backoff[backoff_key] = now + 300.0
+                continue
+            items = (data or {}).get("Items") or []
+            if not items:
+                continue
+            if mtype == "电影":
+                for it in items:
+                    ticks = it.get("RunTimeTicks")
+                    if isinstance(ticks, (int, float)) and not isinstance(ticks, bool) and ticks > 30 * 1e7:
+                        movie_durs.append(float(ticks) / 1e7)
+                if movie_durs:
+                    break
+                continue
+            for it in items:
+                ticks = it.get("RunTimeTicks")
+                if isinstance(ticks, (int, float)) and not isinstance(ticks, bool) and ticks > 30 * 1e7:
+                    series_durs.append(float(ticks) / 1e7)
+                sid = it.get("Id")
+                if not sid:
+                    continue
+                item_eps: list[float] = []
+                if season is not None:
+                    ep_data, ep_ok = _get_json(
+                        inst,
+                        f"[HOST]emby/Shows/{sid}/Episodes?api_key=[APIKEY]&Season={int(season)}&Fields=RunTimeTicks&Limit=30",
+                    )
+                    if not ep_ok:
+                        with self._cache_lock:
+                            self._emby_backoff[backoff_key] = now + 300.0
+                        break
+                    for ep in (ep_data or {}).get("Items") or []:
+                        if ep.get("ParentIndexNumber") == 0:
+                            continue
+                        et = ep.get("RunTimeTicks")
+                        if isinstance(et, (int, float)) and not isinstance(et, bool) and et > 30 * 1e7:
+                            item_eps.append(float(et) / 1e7)
+                if not item_eps:
+                    ep_all, ep_ok = _get_json(
+                        inst,
+                        f"[HOST]emby/Shows/{sid}/Episodes?api_key=[APIKEY]&Fields=RunTimeTicks&Limit=30",
+                    )
+                    if not ep_ok:
+                        with self._cache_lock:
+                            self._emby_backoff[backoff_key] = now + 300.0
+                        break
+                    for ep in (ep_all or {}).get("Items") or []:
+                        # Skip Season 0 / Specials / PVs so short trailers never misclassify a show as short-form.
+                        if ep.get("ParentIndexNumber") == 0:
+                            continue
+                        et = ep.get("RunTimeTicks")
+                        if isinstance(et, (int, float)) and not isinstance(et, bool) and et > 30 * 1e7:
+                            item_eps.append(float(et) / 1e7)
+                ep_durs.extend(item_eps)
+                if len(ep_durs) >= 2:
+                    break
+            if ep_durs or series_durs:
+                break
+
+        if mtype == "电影":
+            if not movie_durs:
+                return None
+            movie_durs.sort()
+            return movie_durs[len(movie_durs) // 2]
+        series_ref = sorted(series_durs)[len(series_durs) // 2] if series_durs else None
+        if ep_durs:
+            ep_durs.sort()
+            med = ep_durs[len(ep_durs) // 2]
+            if med >= 720.0 or len(ep_durs) >= 2:
+                return med
+            if series_ref is not None and series_ref >= 720.0:
+                return series_ref
+            return None
+        return series_ref
+
+    def _query_tmdb_reference_duration(self, media_source: str, media_id: str, mtype: str, season: int | None) -> float | None:
+        if str(media_source or "").strip().casefold() not in ("tmdb", "tmdbid", "themoviedb"):
+            return None
+        try:
+            tmdbid = int(str(media_id).strip())
+        except (TypeError, ValueError):
+            return None
+        try:
+            from app.chain.tmdb import TmdbChain
+            from app.schemas.types import MediaType
+
+            chain = TmdbChain()
+            if mtype == "电影":
+                info = chain.tmdb_info(tmdbid=tmdbid, mtype=MediaType.MOVIE) or {}
+                rt = info.get("runtime")
+                if isinstance(rt, (int, float)) and not isinstance(rt, bool) and rt > 0:
+                    return float(rt) * 60.0
+                return None
+            if season is not None:
+                eps = chain.tmdb_episodes(tmdbid=tmdbid, season=int(season)) or []
+                rts = []
+                for ep in eps:
+                    raw = ep.get("runtime") if isinstance(ep, dict) else getattr(ep, "runtime", None)
+                    if isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw * 60.0 > 30.0:
+                        rts.append(float(raw) * 60.0)
+                if rts:
+                    rts.sort()
+                    return rts[len(rts) // 2]
+            info = chain.tmdb_info(tmdbid=tmdbid, mtype=MediaType.TV) or {}
+            ert = info.get("episode_run_time") or []
+            rts = [float(v) * 60.0 for v in ert if isinstance(v, (int, float)) and not isinstance(v, bool) and v * 60.0 > 30.0]
+            if rts:
+                rts.sort()
+                return rts[len(rts) // 2]
+        except Exception:
+            return None
+        return None
+
+    def lookup_reference_duration(
+        self,
+        media_source: str,
+        media_id: str,
+        mtype: str,
+        season: int | None = None,
+    ) -> float | None:
+        """Resolve typical episode/movie duration (seconds) via cached TMDB -> Emby fallback (fail-open)."""
+        if not media_source or not media_id:
+            return None
+        key = (
+            str(media_source).strip().casefold(),
+            str(media_id).strip(),
+            str(mtype),
+            int(season) if season is not None else None,
+        )
+        now = time.monotonic()
+        with self._cache_lock:
+            hit = self._ref_duration_cache.get(key)
+            if hit and hit[0] > now:
+                return hit[1]
+        ref_s = self._query_tmdb_reference_duration(media_source, media_id, mtype, season)
+        if ref_s is None:
+            ref_s = self._query_emby_reference_duration(media_source, media_id, mtype, season)
+        with self._cache_lock:
+            if len(self._ref_duration_cache) >= 512 and key not in self._ref_duration_cache:
+                oldest = next(iter(self._ref_duration_cache))
+                self._ref_duration_cache.pop(oldest, None)
+            self._ref_duration_cache[key] = (now + (900.0 if ref_s is not None else 120.0), ref_s)
+        return ref_s
+
+    @staticmethod
+    def _clone_subscribe_snapshot(subscribe, **updates):
+        from dataclasses import is_dataclass, replace
+        from types import SimpleNamespace
+
+        if is_dataclass(subscribe):
+            return replace(subscribe, **updates)
+        if hasattr(subscribe, "model_copy"):
+            return subscribe.model_copy(update=updates)
+        base = {
+            "id": getattr(subscribe, "id", None),
+            "type": getattr(subscribe, "type", "电视剧"),
+            "state": getattr(subscribe, "state", "R"),
+            "media_source": getattr(subscribe, "media_source", None),
+            "media_id": getattr(subscribe, "media_id", None),
+            "season": getattr(subscribe, "season", None),
+            "episode_group": getattr(subscribe, "episode_group", None),
+            "best_version": getattr(subscribe, "best_version", 0),
+            "best_version_full": getattr(subscribe, "best_version_full", 0),
+            "current_priority": getattr(subscribe, "current_priority", 0),
+            "episode_priority": getattr(subscribe, "episode_priority", None),
+            "note": getattr(subscribe, "note", None),
+            "start_episode": getattr(subscribe, "start_episode", 1),
+            "total_episode": getattr(subscribe, "total_episode", None),
+            "lack_episode": getattr(subscribe, "lack_episode", None),
+        }
+        base.update(updates)
+        return SimpleNamespace(**base)
+
+    def rollback_subscription_episodes(
+        self,
+        media_source: str,
+        media_id: str,
+        mtype: str = "电视剧",
+        season: int | None = None,
+        episodes: list[int] | tuple[int, ...] = (),
+        restore_priorities: dict[int, int] | None = None,
+    ) -> bool:
+        """Roll back rejected truncated clip progress in active MP V3 subscriptions, preserving healthy library baselines."""
+        if not media_source or not media_id:
+            return False
+        rejected_eps = sorted({int(ep) for ep in (episodes or ()) if isinstance(ep, int) and ep > 0})
+        if mtype == "电视剧" and (season is None or not rejected_eps):
+            return False
+        restore_map = {
+            int(k): int(v)
+            for k, v in (restore_priorities or {}).items()
+            if str(k).isdigit() and isinstance(v, (int, float)) and not isinstance(v, bool) and int(v) > 0
+        }
+        try:
+            import inspect
+            from app.application.subscription.mutation import SubscriptionActor
+            from app.application.subscription.priority import (
+                get_episode_priority,
+                prepare_subscribe_progress_fields,
+            )
+            from app.chain.subscribe import SubscribeChain
+            from app.schemas.types import MediaSource, MediaType
+            from app.sdk.logging import logger
+            from app.sdk.queries import list_subscriptions
+
+            src_norm = str(media_source).strip().casefold()
+            src_enum = MediaSource.TMDB if src_norm in ("tmdb", "tmdbid", "themoviedb") else (
+                MediaSource.Douban if src_norm in ("douban", "doubanid") else src_norm
+            )
+            filters = {
+                "media_source": src_enum,
+                "media_id": str(media_id).strip(),
+                "states": ("N", "R", "P"),
+            }
+            if mtype == "电视剧":
+                filters["media_types"] = (MediaType.TV,)
+                filters["season"] = int(season)
+            else:
+                filters["media_types"] = (MediaType.MOVIE,)
+
+            page = list_subscriptions(filters, {"page": 1, "count": 50})
+            rows = list(getattr(page, "items", None) or ())
+            if not rows:
+                return False
+
+            subscribe_chain = SubscribeChain()
+            actor = SubscriptionActor("SymediaBatchBridge", True)
+            updated_any = False
+
+            def _build_payload(current):
+                if getattr(current, "state", "R") not in ("N", "R", "P"):
+                    return {}
+                if getattr(current, "episode_group", None):
+                    return {}
+                if mtype == "电影":
+                    if not getattr(current, "best_version", False):
+                        return {}
+                    cur_prio = int(getattr(current, "current_priority", None) or 0)
+                    target_prio = int(restore_map.get(0) or 0)
+                    if cur_prio > target_prio:
+                        return {"current_priority": target_prio}
+                    return {}
+
+                total_ep = int(getattr(current, "total_episode", None) or 0)
+                start_ep = int(getattr(current, "start_episode", None) or 1)
+                if start_ep <= 0:
+                    start_ep = 1
+                scoped_eps = [
+                    ep for ep in rejected_eps
+                    if ep >= start_ep and (total_ep <= 0 or ep <= total_ep)
+                ]
+                if not scoped_eps:
+                    return {}
+                existing_note = [int(item) for item in (getattr(current, "note", None) or ()) if str(item).isdigit()]
+                ep_prio = dict(get_episode_priority(current) or {})
+                best_ver = bool(getattr(current, "best_version", False))
+                full_wash = bool(getattr(current, "best_version_full", False))
+
+                if best_ver and not full_wash:
+                    note_set = set(existing_note)
+                    changed = False
+                    for ep in scoped_eps:
+                        key = str(ep)
+                        target_prio = int(restore_map.get(ep) or 0)
+                        old_present = key in ep_prio
+                        old_val = int(ep_prio.get(key) or 0)
+                        if target_prio > 0:
+                            # Library already has a healthy episode: restore its priority and keep note intact.
+                            if not old_present or old_val > target_prio:
+                                ep_prio[key] = target_prio
+                                changed = True
+                            if ep not in note_set:
+                                note_set.add(ep)
+                                changed = True
+                        else:
+                            # Write explicit 0 even when ep_prio was empty so progress cannot inherit stale current_priority.
+                            if not old_present or old_val != 0:
+                                ep_prio[key] = 0
+                                changed = True
+                            if ep in note_set:
+                                note_set.discard(ep)
+                                changed = True
+                    new_note = sorted(note_set)
+                    if not changed and new_note == sorted(existing_note):
+                        return {}
+                    cloned = self._clone_subscribe_snapshot(current, note=new_note, episode_priority=ep_prio)
+                    progress = prepare_subscribe_progress_fields(cloned)
+                    return {"note": new_note, "episode_priority": ep_prio, **progress}
+
+                remove_from_note = {ep for ep in scoped_eps if not restore_map.get(ep)}
+                new_note = [ep for ep in existing_note if ep not in remove_from_note]
+                changed = new_note != existing_note
+                for ep in scoped_eps:
+                    key = str(ep)
+                    target_prio = int(restore_map.get(ep) or 0)
+                    if target_prio > 0:
+                        if int(ep_prio.get(key) or 0) > target_prio:
+                            ep_prio[key] = target_prio
+                            changed = True
+                    elif key in ep_prio:
+                        ep_prio.pop(key, None)
+                        changed = True
+                removed_cnt = len(set(existing_note) - set(new_note))
+                prev_lack = int(getattr(current, "lack_episode", None) or 0)
+                new_lack = prev_lack + removed_cnt
+                if total_ep >= start_ep > 0:
+                    new_lack = min(total_ep - start_ep + 1, new_lack)
+                if best_ver and full_wash:
+                    cur_prio = int(getattr(current, "current_priority", None) or 0)
+                    target_full_prio = min((restore_map.get(ep, 0) for ep in scoped_eps), default=0)
+                    if cur_prio > target_full_prio:
+                        changed = True
+                    if not changed:
+                        return {}
+                    return {
+                        "note": new_note,
+                        "episode_priority": ep_prio,
+                        "current_priority": min(cur_prio, target_full_prio),
+                        "lack_episode": new_lack,
+                    }
+                if not changed:
+                    return {}
+                return {"note": new_note, "episode_priority": ep_prio, "lack_episode": new_lack}
+
+            for row in rows:
+                res = None
+                with subscribe_chain.sync_subscription_mutation_scope() as command:
+                    live_row = None
+                    getter = getattr(command, "get_accessible", None)
+                    if callable(getter):
+                        live_row = getter(row.id, actor)
+                    elif hasattr(subscribe_chain, "subscription_repository"):
+                        live_row = subscribe_chain.subscription_repository.get(row.id)
+                    if live_row is None:
+                        continue
+                    initial_payload = _build_payload(live_row)
+                    if not initial_payload:
+                        continue
+                    update_kwargs = {"existing": live_row, "scene": "115秒传助手异常短片回退"}
+                    try:
+                        if "rebase" in inspect.signature(command.update).parameters:
+                            update_kwargs["rebase"] = _build_payload
+                    except (TypeError, ValueError):
+                        pass
+                    res = command.update(row.id, initial_payload, actor, **update_kwargs)
+                if res:
+                    updated_any = True
+                    logger.warning(
+                        f"115秒传助手：检测到异常短片残片，已自动回退订阅 #{row.id} "
+                        f"({media_source}:{media_id}"
+                        + (f" S{int(season):02d} E{rejected_eps}" if mtype == "电视剧" else "")
+                        + ")"
+                    )
+            return updated_any
+        except Exception as err:
+            try:
+                from app.sdk.logging import logger
+
+                logger.warning(
+                    f"115秒传助手：异常短片回退订阅失败 ({media_source}:{media_id}, {type(err).__name__})"
+                )
+            except Exception:
+                pass
+            return False

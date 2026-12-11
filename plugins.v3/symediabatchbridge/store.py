@@ -338,7 +338,17 @@ class Store:
                                 (job["id"], scope)).fetchone()
             if recent and (scope != "issue" or now - recent[0] < 86400):
                 continue
-            payload = {"title": "115秒传助手 · " + item["notice"], "text": notice_text(job, item)}
+            text = (
+                "\n".join(
+                    notification_media(job, item)[0]
+                    + [f"路线：{job.get('route_name', '默认路线')}", item["message"]]
+                    + ([f"文件：{item['file']}"] if item.get("file") else [])
+                    + ["批次：" + job["id"]]
+                )
+                if item.get("kind") == "truncated_rejected"
+                else notice_text(job, item)
+            )
+            payload = {"title": "115秒传助手 · " + item["notice"], "text": text}
             image = notification_media(job, item)[1]
             if image:
                 payload["image"] = image
@@ -371,9 +381,9 @@ class Store:
     @database_operation
     def pending_notices(self, limit=20):
         with self.connect() as db:
-            return [{"id": r[0], "batch": r[1], "attempts": r[2], **json.loads(r[3])} for r in db.execute(
-                "SELECT n.id,n.batch,n.attempts,n.body FROM notices n JOIN batches b ON b.id=n.batch "
-                "WHERE n.submitted_at=0 AND n.next_at<=? AND b.state!='cancelled' ORDER BY n.id LIMIT ?",
+            return [{"id": r[0], "batch": r[1], "attempts": r[2], "scope": r[3], **json.loads(r[4])} for r in db.execute(
+                "SELECT n.id,n.batch,n.attempts,n.scope,n.body FROM notices n JOIN batches b ON b.id=n.batch "
+                "WHERE n.submitted_at=0 AND n.next_at<=? AND (b.state!='cancelled' OR n.scope LIKE 'truncated_rejected%') ORDER BY n.id LIMIT ?",
                 (time.time(), limit))]
 
     @database_operation
@@ -468,8 +478,14 @@ class Store:
     def cleanup_jobs(self):
         with self.connect() as db:
             return [json.loads(r[0]) for r in db.execute(
-                "SELECT body FROM batches WHERE "
-                "(state='handed_off' OR (state='cancelled' AND json_extract(body,'$.completion_basis')='superseded_by_library')) "
+                "SELECT body FROM batches WHERE ("
+                "state='handed_off' "
+                "OR (state='cancelled' AND json_extract(body,'$.completion_basis')='superseded_by_library') "
+                "OR (state NOT IN ('handed_off','cancelled','deleting') AND EXISTS("
+                "SELECT 1 FROM json_each(body,'$.superseded_files') s "
+                "WHERE COALESCE(json_extract(s.value,'$.local_removed'),0)=0 "
+                "AND COALESCE(json_extract(s.value,'$.quarantine_pending'),0)=0))"
+                ") "
                 "AND json_extract(body,'$.cleanup_local')=1 "
                 "AND COALESCE(json_extract(body,'$.cleanup_done'),0)=0 "
                 "AND COALESCE(json_extract(body,'$.cleanup_next'),0)<=? LIMIT 3", (time.time(),))]

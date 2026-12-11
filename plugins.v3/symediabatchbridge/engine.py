@@ -918,6 +918,158 @@ class Engine:
         if job.get("media_files") and remaining_rel:
             job["media_files"] = [m for m in job["media_files"] if m.get("file") in remaining_rel]
 
+    _TRUNCATED_ROLLBACK_COOLDOWN_SECONDS = 86400
+    _TRUNCATED_ROLLBACK_LEDGER_MAX = 200
+
+    def _load_rollback_ledger(self, now: float) -> dict:
+        getter = getattr(self.store, "meta", None)
+        raw = getter("truncated_rollback_ledger", {}) if callable(getter) else {}
+        if not isinstance(raw, dict):
+            return {}
+        return {
+            k: v for k, v in raw.items()
+            if isinstance(v, dict) and float(v.get("at") or 0) > now - self._TRUNCATED_ROLLBACK_COOLDOWN_SECONDS
+        }
+
+    def _save_rollback_ledger(self, ledger: dict):
+        setter = getattr(self.store, "set_meta", None)
+        if not callable(setter):
+            return
+        if len(ledger) > self._TRUNCATED_ROLLBACK_LEDGER_MAX:
+            items = sorted(ledger.items(), key=lambda kv: float(kv[1].get("at") or 0))
+            ledger = dict(items[-self._TRUNCATED_ROLLBACK_LEDGER_MAX:])
+        setter("truncated_rollback_ledger", ledger)
+
+    @staticmethod
+    def _invoke_rollback(rollback_fn, src, ident, mtype, season, eps, restore_priorities):
+        import inspect
+
+        try:
+            params = inspect.signature(rollback_fn).parameters
+        except (TypeError, ValueError):
+            params = {}
+        if "restore_priorities" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            return rollback_fn(src, ident, mtype, season, eps, restore_priorities=restore_priorities)
+        return rollback_fn(src, ident, mtype, season, eps)
+
+    def _handle_truncated_duration_rejections(self, job, decision) -> str:
+        already = set(job.get("truncated_handled_locals") or ())
+        trunc_details = [
+            d for d in (decision.get("details") or ())
+            if isinstance(d, dict) and d.get("reason") == "truncated_duration" and d.get("local") not in already
+        ]
+        if not trunc_details:
+            return ""
+        now = time.time()
+        ledger = self._load_rollback_ledger(now)
+        ledger_dirty = False
+
+        tv_groups: dict[tuple[str, str, int], set[int]] = {}
+        tv_baselines: dict[tuple[str, str, int], dict[int, int]] = {}
+        movie_groups: dict[tuple[str, str], int] = {}
+        for detail in trunc_details:
+            src = detail.get("media_source") or ""
+            ident = detail.get("media_id") or ""
+            if not (src and ident):
+                continue
+            bmap = detail.get("baseline_priorities") or {}
+            if detail.get("type") == "电视剧":
+                for pair in detail.get("units") or ():
+                    if isinstance(pair, (list, tuple)) and len(pair) == 2 and pair[0] is not None and pair[1]:
+                        gkey = (src, ident, int(pair[0]))
+                        ep_num = int(pair[1])
+                        tv_groups.setdefault(gkey, set()).add(ep_num)
+                        bscore = int(bmap.get(str(ep_num)) or 0)
+                        if bscore > 0:
+                            cur = tv_baselines.setdefault(gkey, {}).get(ep_num, 0)
+                            if bscore > cur:
+                                tv_baselines[gkey][ep_num] = bscore
+            elif detail.get("type") == "电影":
+                bscore = int(bmap.get("0") or 0)
+                cur = movie_groups.get((src, ident), 0)
+                movie_groups[(src, ident)] = max(cur, bscore)
+
+        rollback_fn = getattr(self.host, "rollback_subscription_episodes", None)
+        rolled_back = 0
+        circuit_tripped = 0
+        if callable(rollback_fn):
+            for gkey, eps in sorted(tv_groups.items()):
+                src, ident, season = gkey
+                allowed_eps = []
+                for ep in sorted(eps):
+                    lkey = f"{src}:{ident}:tv:{season}:{ep}"
+                    if lkey in ledger:
+                        circuit_tripped += 1
+                    else:
+                        allowed_eps.append(ep)
+                if not allowed_eps:
+                    continue
+                restore = {ep: tv_baselines.get(gkey, {}).get(ep, 0) for ep in allowed_eps if tv_baselines.get(gkey, {}).get(ep, 0) > 0}
+                try:
+                    if self._invoke_rollback(rollback_fn, src, ident, "电视剧", season, allowed_eps, restore):
+                        rolled_back += 1
+                        for ep in allowed_eps:
+                            ledger[f"{src}:{ident}:tv:{season}:{ep}"] = {"at": now, "batch": job["id"]}
+                        ledger_dirty = True
+                except Exception:
+                    pass
+            for (src, ident), bscore in sorted(movie_groups.items()):
+                lkey = f"{src}:{ident}:movie:0:0"
+                if lkey in ledger:
+                    circuit_tripped += 1
+                    continue
+                restore = {0: bscore} if bscore > 0 else {}
+                try:
+                    if self._invoke_rollback(rollback_fn, src, ident, "电影", None, (), restore):
+                        rolled_back += 1
+                        ledger[lkey] = {"at": now, "batch": job["id"]}
+                        ledger_dirty = True
+                except Exception:
+                    pass
+
+        if ledger_dirty:
+            self._save_rollback_ledger(ledger)
+
+        job["truncated_handled_locals"] = sorted(already | {d["local"] for d in trunc_details if d.get("local")})
+        self.store.save(job)
+        first = trunc_details[0]
+        dur_min = float(first.get("duration_seconds") or 0) / 60.0
+        ref_sec = first.get("reference_seconds")
+        first_rel = first.get("relative") or Path(str(first.get("local") or "")).name
+        if ref_sec:
+            notice_msg = (
+                f"检测到 {len(trunc_details)} 个异常短片残片（首项实测 {dur_min:.1f} 分钟，"
+                f"远低于参考正片 {float(ref_sec) / 60.0:.1f} 分钟），已拒绝上传 115 与移交"
+            )
+        else:
+            thr_min = float(first.get("threshold_seconds") or 0) / 60.0
+            notice_msg = (
+                f"检测到 {len(trunc_details)} 个异常短片残片（首项实测 {dur_min:.1f} 分钟 < 阈值 {thr_min:.1f} 分钟），"
+                f"已拒绝上传 115 与移交"
+            )
+        suffix_parts = []
+        if rolled_back:
+            suffix_parts.append(f"已自动回退 {rolled_back} 条 MP 订阅等待重抓完整正片")
+        if circuit_tripped:
+            suffix_parts.append("24 小时内该集已多次拦截残片（疑多站镜像同源毒片），已触发熔断停止自动回退，请人工排查换源或排组")
+        if not rolled_back and not circuit_tripped and (tv_groups or movie_groups):
+            suffix_parts.append("未命中可回退的活跃订阅，请人工确认")
+        suffix = "；".join(suffix_parts)
+        if suffix:
+            notice_msg += "，" + suffix
+        self.store.record(
+            job,
+            event(
+                "truncated_rejected",
+                notice_msg,
+                level="warning",
+                file=first_rel,
+                notice="拦截异常短片残片",
+                scope=f"truncated_rejected:{first_rel}",
+            ),
+        )
+        return suffix
+
     def _begin_full_superseded(self, job, decision, source):
         now = time.time()
         by_local = {e["local"]: e for e in job.get("files", []) if e.get("local")}
@@ -937,6 +1089,10 @@ class Engine:
                 final_files.append(existing)
         job["files"] = final_files
         job.pop("hash_progress", None)
+        # Execute truncated rollback & alert BEFORE transitioning to terminal cancelled state
+        # so a crash/stop mid-way retries cleanly instead of losing rollback & notice.
+        trunc_suffix = self._handle_truncated_duration_rejections(job, decision)
+        final_msg = decision["message"] + (f"（{trunc_suffix}）" if trunc_suffix else "")
         touched_cloud = any(
             e.get("uploaded") or e.get("instant_requests") or e.get("normal_requests")
             for e in job.get("files", [])
@@ -950,7 +1106,7 @@ class Engine:
                 superseded_by=decision["details"],
                 next_check=0,
                 attempts=0,
-                message=decision["message"],
+                message=final_msg,
             )
             self.store.save(job)
             return
@@ -959,12 +1115,12 @@ class Engine:
             "parent": parent,
             "target": child_path(parent, job["id"]),
             "details": decision["details"],
-            "message": decision["message"],
+            "message": final_msg,
             "at": now,
         }
         job.update(
             state="isolating",
-            message="正在隔离已被媒体库更优版本取代的云端暂存目录",
+            message="正在隔离已被拦截的云端暂存目录",
             next_check=0,
             attempts=0,
         )
@@ -972,6 +1128,9 @@ class Engine:
         self._finish_batch_quarantine(job, source)
 
     def _commit_partial_superseded(self, job, decision, source, touched_cloud):
+        # Handle truncated rollback & alert BEFORE _narrow_manifest prunes media_files
+        # so notification_media retains season/episode metadata and poster, and crashes cannot lose rollback.
+        trunc_suffix = self._handle_truncated_duration_rejections(job, decision)
         q_root = child_path(child_path(self.config.cd2_staging, "_防降级已拦截/分集"), job["id"])
         for entry in decision["excluded_entries"]:
             if entry.get("local") in touched_cloud:
@@ -980,20 +1139,27 @@ class Engine:
         self._record_superseded_entries(job, decision["excluded_entries"])
         self._narrow_manifest(job, decision["excluded_locals"], self.config)
         self.store.save(job)
-        self.store.record(job, event("superseded_partial", decision["partial_message"]))
+        partial_msg = decision["partial_message"] + (f"（{trunc_suffix}）" if trunc_suffix else "")
+        self.store.record(job, event("superseded_partial", partial_msg))
         if any(s.get("quarantine_pending") for s in job.get("superseded_files", ())):
             self._reconcile_partial_quarantine(job, source)
 
     def _enforce_quality_gate_pre_upload(self, job, candidates, source):
         from .quality_gate import evaluate_candidates
 
+        probed_before = dict(job.get("probed_durations") or {})
         touched_cloud = {
             e["local"] for e in job.get("files", [])
             if e.get("local") and (e.get("uploaded") or e.get("instant_requests") or e.get("normal_requests"))
         }
-        decision = evaluate_candidates(job, candidates, self.config, self.host, self.store, defer_locals=touched_cloud)
+        decision = evaluate_candidates(
+            job, candidates, self.config, self.host, self.store,
+            defer_locals=touched_cloud, stop=self.stop,
+        )
         mode = decision.get("mode")
         if mode == "allow":
+            if (job.get("probed_durations") or {}) != probed_before:
+                self.store.save(job)
             return candidates
         if mode == "full":
             self._begin_full_superseded(job, decision, source)
@@ -1005,6 +1171,7 @@ class Engine:
     def _enforce_quality_gate_pre_handoff(self, job, source):
         from .quality_gate import evaluate_candidates
 
+        probed_before = dict(job.get("probed_durations") or {})
         media_by_file = {
             m.get("file"): m for m in job.get("media_files", [])
             if isinstance(m, dict) and m.get("file")
@@ -1028,9 +1195,11 @@ class Engine:
                 "media": media,
                 "accepted_signature": entry.get("signature"),
             })
-        decision = evaluate_candidates(job, sealed_candidates, self.config, self.host, self.store)
+        decision = evaluate_candidates(job, sealed_candidates, self.config, self.host, self.store, stop=self.stop)
         mode = decision.get("mode")
         if mode == "allow":
+            if (job.get("probed_durations") or {}) != probed_before:
+                self.store.save(job)
             return True
         if mode == "full":
             self._begin_full_superseded(job, decision, source)
