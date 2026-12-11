@@ -129,7 +129,7 @@ class DoubanRankPlusOptimized(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/eitelkeit0708/MoviePilot-Plugins/main/icons/DouBanRankPlus.png"
     # 插件版本
-    plugin_version = "2.4.2"
+    plugin_version = "2.4.3"
     legacy_plugin_names = ("豆瓣榜单Plus优化版",)
     media_cache_ttl = 86400
     media_cache_maxsize = 1024
@@ -146,6 +146,8 @@ class DoubanRankPlusOptimized(_PluginBase):
 
     _retry_delays = (15 * 60, 60 * 60, 6 * 60 * 60)
     _season_retry_delay = 24 * 60 * 60
+    _tmdb_wait_max_attempts = 14
+    _tmdb_wait_message = "尚未匹配到 TMDB 作品，按仅允许 TMDB 建订设置暂缓"
     _retryable_statuses = {
         Status.UNRECOGNIZED.value, Status.SUBSCRIPTION_FAILED.value,
         Status.PROCESS_FAILED.value, Status.YEAR_UNKNOWN.value, Status.RATING_UNKNOWN.value,
@@ -179,6 +181,9 @@ class DoubanRankPlusOptimized(_PluginBase):
     _proxy: bool = False
     _is_seasons_all: bool = True
     _release_year: int = 0
+    _movie_recent_years: int = 0
+    _movie_skip_future: bool = False
+    _require_tmdb: bool = False
     _min_sleep_time: int = 3
     _max_sleep_time: int = 10
     _history_type: str = HistoryDataType.LATEST.value
@@ -240,6 +245,20 @@ class DoubanRankPlusOptimized(_PluginBase):
         logger.warn("处理间隔格式不正确，使用默认值 3,10（允许 0 至 3600 秒）")
         return 3, 10
 
+    @staticmethod
+    def __non_negative_int(value, default: int = 0) -> int:
+        raw = str(value if value is not None else "").strip()
+        if not raw:
+            return default
+        try:
+            parsed = int(raw)
+            if parsed >= 0:
+                return parsed
+        except (ValueError, TypeError):
+            pass
+        logger.warn(f"整数配置值无效（{raw}），使用默认值 {default}")
+        return default
+
     def __configure_plugin(self, config):
         self.subscribechain = SubscribeChain()
         self.mediachain = MediaChain()
@@ -268,6 +287,9 @@ class DoubanRankPlusOptimized(_PluginBase):
             if str(config.get("release_year") or "").strip()
             else 0
         )
+        self._movie_recent_years = self.__non_negative_int(config.get("movie_recent_years"), 0)
+        self._movie_skip_future = bool(config.get("movie_skip_future", False))
+        self._require_tmdb = bool(config.get("require_tmdb", False))
 
         self._vote = (
             float(str(config.get("vote", "")).strip())
@@ -1044,6 +1066,32 @@ class DoubanRankPlusOptimized(_PluginBase):
                                         }
                                     ],
                                 },
+                                {
+                                    "component": "VCol",
+                                    "props": {"cols": 6, "md": 4},
+                                    "content": [
+                                        {
+                                            "component": "VSwitch",
+                                            "props": {
+                                                "model": "movie_skip_future",
+                                                "label": "屏蔽未来年份电影",
+                                            },
+                                        }
+                                    ],
+                                },
+                                {
+                                    "component": "VCol",
+                                    "props": {"cols": 6, "md": 4},
+                                    "content": [
+                                        {
+                                            "component": "VSwitch",
+                                            "props": {
+                                                "model": "require_tmdb",
+                                                "label": "仅允许 TMDB 建订",
+                                            },
+                                        }
+                                    ],
+                                },
                             ],
                         },
                         {
@@ -1131,7 +1179,7 @@ class DoubanRankPlusOptimized(_PluginBase):
                             "content": [
                                 {
                                     "component": "VCol",
-                                    "props": {"cols": 12, "md": 6},
+                                    "props": {"cols": 12, "md": 4},
                                     "content": [
                                         {
                                             "component": "VTextField",
@@ -1145,14 +1193,28 @@ class DoubanRankPlusOptimized(_PluginBase):
                                 },
                                 {
                                     "component": "VCol",
-                                    "props": {"cols": 12, "md": 6},
+                                    "props": {"cols": 12, "md": 4},
                                     "content": [
                                         {
                                             "component": "VTextField",
                                             "props": {
                                                 "model": "release_year",
-                                                "label": "上映年份",
-                                                "placeholder": "年份大于等于该值才订阅",
+                                                "label": "全局上映年份下限",
+                                                "placeholder": "影剧共用；年份大于等于该值才订阅",
+                                            },
+                                        }
+                                    ],
+                                },
+                                {
+                                    "component": "VCol",
+                                    "props": {"cols": 12, "md": 4},
+                                    "content": [
+                                        {
+                                            "component": "VTextField",
+                                            "props": {
+                                                "model": "movie_recent_years",
+                                                "label": "电影滚动年份窗口（年）",
+                                                "placeholder": "仅限电影：0/留空不限；1=近1年(去年至今)",
                                             },
                                         }
                                     ],
@@ -1424,6 +1486,9 @@ class DoubanRankPlusOptimized(_PluginBase):
                 "clear": False,
                 "clear_unrecognized": False,
                 "release_year": "0",
+                "movie_recent_years": "0",
+                "movie_skip_future": False,
+                "require_tmdb": False,
                 "sleep_time": "3,10",
                 "is_seasons_all": True,
                 "is_only_movies": False,
@@ -1907,6 +1972,9 @@ class DoubanRankPlusOptimized(_PluginBase):
             "is_seasons_all": self._is_seasons_all,
             "is_only_movies": self._is_only_movies,
             "release_year": str(self._release_year),
+            "movie_recent_years": str(self._movie_recent_years),
+            "movie_skip_future": self._movie_skip_future,
+            "require_tmdb": self._require_tmdb,
             "sleep_time": f"{self._min_sleep_time},{self._max_sleep_time}",
             "history_type": self._history_type,
             "is_exit_ip_rate_limit": self._is_exit_ip_rate_limit,
@@ -1975,6 +2043,15 @@ class DoubanRankPlusOptimized(_PluginBase):
 
                     self._release_year = __original_config.get(
                         "release_year", self._release_year
+                    )
+                    self._movie_recent_years = self.__non_negative_int(
+                        __original_config.get("movie_recent_years"), self._movie_recent_years
+                    )
+                    self._movie_skip_future = bool(
+                        __original_config.get("movie_skip_future", self._movie_skip_future)
+                    )
+                    self._require_tmdb = bool(
+                        __original_config.get("require_tmdb", self._require_tmdb)
                     )
                     self._min_sleep_time, self._max_sleep_time = self.__sleep_range(
                         __original_config.get("sleep_time", "3,10")
@@ -2100,7 +2177,9 @@ class DoubanRankPlusOptimized(_PluginBase):
                     continue
                 context = contexts.get(previous.get("source"))
                 if context and previous.get("rss_info") and (not retry_only or previous.get("unique") in requested):
-                    self.__dispatch_item(previous["rss_info"], context, history, history_by_key, processed)
+                    self.__dispatch_item(
+                        previous["rss_info"], context, history, history_by_key, processed, from_rss=False
+                    )
             logger.info("所有榜单RSS刷新完成")
         finally:
             self._task_work_index = None
@@ -2201,9 +2280,17 @@ class DoubanRankPlusOptimized(_PluginBase):
         return next_at <= now
 
     @classmethod
-    def __history_due(cls, record, now):
+    def __history_due(cls, record, now, *, from_rss=True):
         if not record or record.get("manual_retry"):
             return True
+        if (from_rss and record.get("status") == Status.YEAR_NOT_MATCH.value
+                and record.get("future_year") and str(record.get("future_year")).isdigit()
+                and current_local_now().year >= int(record["future_year"])):
+            return True
+        if record.get("awaiting_tmdb") and not from_rss:
+            attempts = (record.get("retry") or {}).get("attempts", 0)
+            if attempts >= len(cls._retry_delays):
+                return False
         if record.get("retry") is not None:
             return cls.__retry_due(record, now)
         if record.get("season_results"):
@@ -2211,13 +2298,20 @@ class DoubanRankPlusOptimized(_PluginBase):
         return cls.__retry_due(record, now)
 
     @classmethod
-    def __failure_retry(cls, previous, status):
+    def __failure_retry(cls, previous, status, *, awaiting_tmdb=False):
         waiting = status == Status.SEASON_UNKNOWN
         was_waiting = previous.get("status") == Status.SEASON_UNKNOWN.value
-        previous_retry = previous.get("retry") if waiting == was_waiting else None
+        was_awaiting_tmdb = bool(previous.get("awaiting_tmdb"))
+        previous_retry = (
+            previous.get("retry")
+            if waiting == was_waiting and awaiting_tmdb == was_awaiting_tmdb
+            else None
+        )
         attempts = (previous_retry or {}).get("attempts", 0) + 1
         delay = cls._retry_delays[attempts - 1] if attempts <= len(cls._retry_delays) else None
         if waiting and delay is None:
+            delay = cls._season_retry_delay
+        elif awaiting_tmdb and delay is None and attempts < cls._tmdb_wait_max_attempts:
             delay = cls._season_retry_delay
         return {"attempts": attempts, "next_retry_at": time.time() + delay if delay is not None else None}
 
@@ -2236,7 +2330,7 @@ class DoubanRankPlusOptimized(_PluginBase):
         self.save_data("history", history)
         self.__remember_successes(saved)
 
-    def __dispatch_item(self, rss_info, context, history, history_by_key, processed):
+    def __dispatch_item(self, rss_info, context, history, history_by_key, processed, *, from_rss=True):
         rss_info = self.__apply_type_hint(rss_info, context.get("rss_type"))
         if not isinstance(rss_info, dict) or not isinstance(rss_info.get("title"), str) or not rss_info["title"].strip():
             logger.warn("RSS条目缺少标题，跳过")
@@ -2245,13 +2339,21 @@ class DoubanRankPlusOptimized(_PluginBase):
         if key in processed:
             return
         previous = deepcopy(self.__find_history(history_by_key, rss_info) or {})
-        if not self.__history_due(previous, time.time()):
+        if not self.__history_due(previous, time.time(), from_rss=from_rss):
             return
         delay = max(0, self._next_item_at - time.monotonic())
         if self._event.is_set() or (delay and self._event.wait(delay)):
             return
         processed.add(key)
+        future_unlocked = bool(
+            from_rss and previous.get("status") == Status.YEAR_NOT_MATCH.value
+            and previous.get("future_year") and str(previous.get("future_year")).isdigit()
+            and current_local_now().year >= int(previous["future_year"])
+        )
         payload = deepcopy(previous)
+        if future_unlocked:
+            payload.pop("season_results", None)
+            payload.pop("future_year", None)
         payload.update(self.__get_history_unrecognized_payload(
             rss_info["title"], previous.get("unique") or key, rss_info.get("year"), rss_info.get("doubanid")
         ))
@@ -2337,8 +2439,18 @@ class DoubanRankPlusOptimized(_PluginBase):
         seasons_info = self.__season_catalog(mediainfo)
         if problem:
             status, message = problem
-            payload.update(status=status.value, error=message, retry=self.__failure_retry(previous, status))
+            awaiting_tmdb = (status == Status.IDENTITY_MISMATCH and message == self._tmdb_wait_message)
+            payload.update(
+                status=status.value,
+                error=message,
+                retry=self.__failure_retry(previous, status, awaiting_tmdb=awaiting_tmdb),
+            )
+            if awaiting_tmdb:
+                payload["awaiting_tmdb"] = True
+            else:
+                payload.pop("awaiting_tmdb", None)
             return
+        payload.pop("awaiting_tmdb", None)
         source, media_id = resolve_media_identity(media=mediainfo)
         identity = {
             "type": mediainfo.type.value,
@@ -2427,16 +2539,163 @@ class DoubanRankPlusOptimized(_PluginBase):
             if status.value in self._retryable_statuses:
                 result["retry"] = self.__failure_retry(old_result, status)
             results[key] = result
+            if (not is_tv and status == Status.YEAR_NOT_MATCH and self._movie_skip_future
+                    and re.fullmatch(r"\d{4}", str(mediainfo.year or ""))
+                    and int(mediainfo.year) > current_local_now().year):
+                payload["future_year"] = int(mediainfo.year)
+            else:
+                payload.pop("future_year", None)
             self.__summarize(payload)
             self.__save_history_item(history, history_by_key, payload)
         self.__summarize(payload)
 
     @staticmethod
     def __title_key(title):
-        return "".join(unicodedata.normalize("NFKC", title or "").casefold().split())
+        stripped = "".join(ch for ch in (title or "") if unicodedata.category(ch) != "Cf")
+        return "".join(unicodedata.normalize("NFKC", stripped).casefold().split())
+
+    @classmethod
+    def __tv_sequel_candidates(cls, title: str) -> List[Tuple[str, int | None, bool]]:
+        """从豆瓣剧集续季/副标题词条拆解 (主剧名, 明确季号提示, 是否副标题拆解)。"""
+        cleaned = cls.__clean_title(title, MediaType.TV)
+        if not cleaned:
+            return []
+        candidates: List[Tuple[str, int | None, bool]] = []
+        seen = set()
+
+        def add(base: str, hint: int | None, is_sub: bool):
+            base = base.strip(" ·・:：-_")
+            if len(base) < 2 or base == cleaned:
+                return
+            item = (base, hint, is_sub)
+            if item not in seen:
+                seen.add(item)
+                candidates.append(item)
+
+        # 1. 末尾纯数字季号：好搭档2 / 恋爱兄妹2 / 忙忙碌碌寻宝藏2（仅 2..20，且前缀不以数字结尾防 2026 误拆）
+        m_num = re.fullmatch(r"(.+?)\s*([2-9]|1[0-9]|20)", cleaned)
+        if m_num and not re.search(r"[0-9]$", m_num.group(1)):
+            add(m_num.group(1), int(m_num.group(2)), False)
+
+        # 2. 末尾 4 位年份：披荆斩棘2026 / 歌手 2026
+        m_yr = re.fullmatch(r"(.+?)\s*(19\d{2}|20\d{2})", cleaned)
+        if m_yr:
+            add(m_yr.group(1), None, False)
+
+        # 3. 末尾 年番N / 第X季
+        m_nf = re.fullmatch(r"(.+?)\s*(?:年番\s*\d+|第\s*[一二三四五六七八九十\d]+\s*季)", cleaned)
+        if m_nf:
+            add(m_nf.group(1), None, False)
+
+        # 4. 副标题分隔符：魔鬼的计谋：死亡重启 / 声生不息·天涯共此时
+        m_sub = re.match(r"^([^：:·・]{2,}?)[：:·・].+$", cleaned)
+        if m_sub:
+            add(m_sub.group(1), None, True)
+
+        return candidates
+
+    def __match_projected_tv_sequel(self, cleaned_title, rss_info, projected):
+        """校验 MP 豆瓣→TMDB 投影结果是否精确匹配豆瓣续季词条的唯一年份季。"""
+        rss_year = str(rss_info.get("year") or "")
+        if not projected or projected.type != MediaType.TV or not re.fullmatch(r"\d{4}", rss_year):
+            return None
+        proj_keys = {self.__title_key(name) for name in (projected.title, projected.original_title) if name}
+        catalog = self.__season_catalog(projected)
+        for base_title, season_hint, _ in self.__tv_sequel_candidates(cleaned_title):
+            if self.__title_key(base_title) not in proj_keys:
+                continue
+            matched_seasons = [
+                s for s, info in catalog.items()
+                if s > 0 and info.get("episodes", 0) > 0 and info.get("year") == rss_year
+                and (season_hint is None or s == season_hint)
+            ]
+            if len(matched_seasons) == 1:
+                return matched_seasons[0]
+        return None
+
+    def __resolve_tv_sequel_tmdb(self, cleaned_title, rss_info, douban_media, *, cache=True):
+        """当常规识别与投影未命中 TMDB 时，按续季/副标题拆解并严格校验唯一年份季。"""
+        rss_year = str(rss_info.get("year") or "")
+        if not re.fullmatch(r"\d{4}", rss_year):
+            return None
+        douban_ep_count = None
+        if douban_media is not None:
+            db_catalog = self.__season_catalog(douban_media)
+            pos_eps = [info["episodes"] for s, info in db_catalog.items() if s > 0 and info.get("episodes", 0) > 0]
+            if len(pos_eps) == 1:
+                douban_ep_count = pos_eps[0]
+
+        for base_title, season_hint, is_subtitle_split in self.__tv_sequel_candidates(cleaned_title):
+            base_key = self.__title_key(base_title)
+            query = MetaInfo(base_title, mtype=MediaType.TV)
+            query.name = base_title
+            query.begin_season = None
+            query.year = None
+            query.type = MediaType.TV
+            raw_hits = self.mediachain.search_medias(meta=query, media_source=(MediaSource.TMDB,)) or []
+            exact_ids = []
+            sibling_ids = []
+            seen_ids = set()
+            for item in raw_hits:
+                if item.type != MediaType.TV:
+                    continue
+                src, mid = resolve_media_identity(media=item)
+                if src != MediaSource.TMDB or not mid or mid in seen_ids:
+                    continue
+                seen_ids.add(mid)
+                item_keys = {self.__title_key(n) for n in (item.title, item.original_title) if n}
+                if base_key in item_keys:
+                    exact_ids.append(mid)
+                elif is_subtitle_split and any(k.startswith(base_key) and len(k) > len(base_key) for k in item_keys):
+                    sibling_ids.append(mid)
+
+            matched = []
+            for mid in exact_ids[:5]:
+                detail = self.mediachain.recognize_media(
+                    mtype=MediaType.TV, media_source=MediaSource.TMDB, media_id=mid, cache=cache,
+                )
+                if not detail or resolve_media_identity(media=detail) != (MediaSource.TMDB, mid):
+                    continue
+                if detail.type != MediaType.TV:
+                    continue
+                detail_keys = {self.__title_key(n) for n in (detail.title, detail.original_title) if n}
+                if base_key not in detail_keys:
+                    continue
+                catalog = self.__season_catalog(detail)
+                for s, info in catalog.items():
+                    if s > 0 and info.get("episodes", 0) > 0 and info.get("year") == rss_year:
+                        if season_hint is None or s == season_hint:
+                            matched.append((detail, s, info["episodes"]))
+
+            if len(matched) != 1:
+                continue
+
+            winner_detail, winner_season, winner_eps = matched[0]
+            if is_subtitle_split and sibling_ids:
+                sibling_year_eps = []
+                for sib_id in sibling_ids[:3]:
+                    sib = self.mediachain.recognize_media(
+                        mtype=MediaType.TV, media_source=MediaSource.TMDB, media_id=sib_id, cache=cache,
+                    )
+                    if not sib or resolve_media_identity(media=sib) != (MediaSource.TMDB, sib_id):
+                        continue
+                    sib_cat = self.__season_catalog(sib)
+                    for s, info in sib_cat.items():
+                        if s > 0 and info.get("episodes", 0) > 0 and info.get("year") == rss_year:
+                            sibling_year_eps.append(info["episodes"])
+                if sibling_year_eps:
+                    # 存在同年衍生季（如 奔跑吧 vs 奔跑吧·特别篇、魔鬼的计谋 vs B计划）时，必须由豆瓣集数唯一佐证。
+                    if douban_ep_count is None or winner_eps != douban_ep_count or douban_ep_count in sibling_year_eps:
+                        continue
+            logger.info(
+                f"豆瓣续季词条 {cleaned_title} ({rss_year}) 已精准映射至 TMDB:{winner_detail.media_id} "
+                f"{winner_detail.title} 第 {winner_season} 季"
+            )
+            return winner_detail, winner_season
+        return None
 
     def __identify_rss_media(self, rss_info, meta, inferred_type, *, cache=True):
-        title = rss_info["title"]
+        title = self.__clean_title(rss_info["title"], inferred_type)
         season = meta.begin_season
         # BBC's Blue Planet III is a separate TMDB series, with six episodes in S01.
         if (inferred_type == MediaType.TV and season == 3 and str(rss_info.get("year")) == "2026"
@@ -2522,22 +2781,42 @@ class DoubanRankPlusOptimized(_PluginBase):
                             mtype=candidate.type, media_source=MediaSource.TMDB,
                             media_id=str(projection["id"]), cache=cache,
                         )
-                        if (not projected or
-                                not title_keys.intersection(self.__title_key(name) for name in
-                                                            (projected.title, projected.original_title)) or
-                                self.__recognition_problem(rss_info, meta, inferred_type, projected,
-                                                           self.__season_catalog(projected))):
-                            return candidate, season, False, (
-                                Status.IDENTITY_MISMATCH, "豆瓣条目与 MP 换算出的 TMDB 作品不一致，暂缓订阅"
+                        if projected and (
+                            title_keys.intersection(
+                                self.__title_key(name) for name in (projected.title, projected.original_title)
                             )
-                        candidate = projected
+                            and self.__recognition_problem(
+                                rss_info, meta, inferred_type, projected, self.__season_catalog(projected)
+                            ) is None
+                        ):
+                            return projected, season, False, None
+                        if projected and candidate.type == MediaType.TV:
+                            matched_season = self.__match_projected_tv_sequel(title, rss_info, projected)
+                            if matched_season is not None:
+                                return projected, matched_season, True, None
+                        return candidate, season, False, (
+                            Status.IDENTITY_MISMATCH, "豆瓣条目与 MP 换算出的 TMDB 作品不一致，暂缓订阅"
+                        )
+                if source == MediaSource.Douban and candidate.type == MediaType.TV:
+                    sequel_match = self.__resolve_tv_sequel_tmdb(title, rss_info, candidate, cache=cache)
+                    if sequel_match is not None:
+                        return sequel_match[0], sequel_match[1], True, None
+                if source == MediaSource.Douban and self._require_tmdb:
+                    return candidate, season, False, (Status.IDENTITY_MISMATCH, self._tmdb_wait_message)
                 return candidate, season, False, None
             if len(verified) > 1:
                 return verified[0], season, False, (
                     Status.IDENTITY_MISMATCH, "有多个标题、年份和季度均匹配的条目，暂缓订阅"
                 )
+        if inferred_type == MediaType.TV:
+            sequel_match = self.__resolve_tv_sequel_tmdb(title, rss_info, None, cache=cache)
+            if sequel_match is not None:
+                return sequel_match[0], sequel_match[1], True, None
         if recognized and problem is None:
-            problem = (Status.IDENTITY_MISMATCH, "未核实 RSS 与媒体目录的作品身份，暂缓订阅")
+            if self._require_tmdb and resolve_media_identity(media=recognized)[0] != MediaSource.TMDB:
+                problem = (Status.IDENTITY_MISMATCH, self._tmdb_wait_message)
+            else:
+                problem = (Status.IDENTITY_MISMATCH, "未核实 RSS 与媒体目录的作品身份，暂缓订阅")
         return recognized, season, False, problem
 
     @classmethod
@@ -2641,13 +2920,33 @@ class DoubanRankPlusOptimized(_PluginBase):
             )
 
         # 判断上映年份是否符合要求
-        if self._release_year and not re.fullmatch(r"\d{4}", str(mediainfo.year or "")):
+        is_movie = mediainfo.type == MediaType.MOVIE
+        need_year = bool(self._release_year) or (
+            is_movie and (self._movie_recent_years > 0 or self._movie_skip_future)
+        )
+        if need_year and not re.fullmatch(r"\d{4}", str(mediainfo.year or "")):
             return Status.YEAR_UNKNOWN, "MP识别结果缺少有效年份，暂不判断年份条件"
-        if self._release_year and int(mediainfo.year) < int(self._release_year):
-            logger.info(
-                f"{mediainfo.title_year} 上映年份: {mediainfo.year}, 不符合要求"
-            )
-            return Status.YEAR_NOT_MATCH, "上映年份低于设定值"
+        if need_year:
+            media_year = int(mediainfo.year)
+            if self._release_year and media_year < int(self._release_year):
+                logger.info(
+                    f"{mediainfo.title_year} 上映年份: {mediainfo.year}, 不符合要求"
+                )
+                return Status.YEAR_NOT_MATCH, "上映年份低于设定值"
+            if is_movie:
+                current_year = current_local_now().year
+                if self._movie_recent_years > 0:
+                    min_movie_year = current_year - self._movie_recent_years
+                    if media_year < min_movie_year:
+                        logger.info(
+                            f"{mediainfo.title_year} 电影年份 {media_year} 早于近 {self._movie_recent_years} 年窗口（>= {min_movie_year}），跳过"
+                        )
+                        return Status.YEAR_NOT_MATCH, f"电影年份早于近 {self._movie_recent_years} 年窗口（需 >= {min_movie_year}）"
+                if self._movie_skip_future and media_year > current_year:
+                    logger.info(
+                        f"{mediainfo.title_year} 电影年份 {media_year} 晚于当前年份 {current_year}（未来画饼片），暂不订阅"
+                    )
+                    return Status.YEAR_NOT_MATCH, f"未来年份电影（{media_year} > {current_year}），暂不订阅"
         # 判断评分是否符合要求
         rating = mediainfo.vote_average
         if self._vote and (isinstance(rating, bool) or not isinstance(rating, (int, float))
@@ -3063,8 +3362,11 @@ class DoubanRankPlusOptimized(_PluginBase):
 
     @staticmethod
     def __clean_title(title: str, mtype=None) -> str:
-        """仅整理空白；明确季号交给 MP 解析，数字片名不推断成续季。"""
-        return " ".join(title.split()) if title else title
+        """清理不可见格式字符与空白；明确季号交给 MP 解析，数字片名不推断成续季。"""
+        if not title:
+            return title
+        cleaned = "".join(ch for ch in title if unicodedata.category(ch) != "Cf")
+        return " ".join(cleaned.split())
 
     @staticmethod
     def __get_history_unrecognized_payload(

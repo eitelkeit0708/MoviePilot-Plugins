@@ -1,4 +1,4 @@
-# 豆瓣榜单订阅Plus优化版 2.4.2 (V3)
+# 豆瓣榜单订阅Plus优化版 2.4.3 (V3)
 
 V3-only port of `DoubanRankPlusOptimized` 1.0.11. Preserves the accepted V2
 workflow: RSS parsing/filtering, year/rating checks, movie wash with
@@ -22,6 +22,15 @@ loops with season dedup, failure retry schedule, and history dedup.
   still accepts legacy raw V2 payloads.
 - Class/plugin ID, config/data keys, auth modes (`bear`/`apikey`) and clone IDs
   are unchanged.
+- Movie-only rolling year window (`movie_recent_years`) and future-year filter
+  (`movie_skip_future`, automatically unlocking when the release year arrives
+  and the movie re-enters RSS) filter old/unreleased movies without affecting
+  returning TV seasons.
+- Strips invisible Unicode format characters (`Cf`) from RSS titles, resolves
+  Douban TV sequel/subtitle entries to the exact TMDB season by release year
+  (single-season target only, with sibling episode-count disambiguation), and
+  supports `require_tmdb` to defer instead of creating `media_source="douban"`
+  orphan subscriptions.
 
 Minimum considered host: MoviePilot 3.2.4 (`dist/mpv3-audit-20261106/host-v3`).
 No production deployment or network validation is performed here.

@@ -927,7 +927,7 @@ class HistoryPageTests(unittest.TestCase):
 
 class ContractTests(unittest.TestCase):
     def test_version_api_models_auth_and_clone_paths(self):
-        self.assertEqual(MOD.DoubanRankPlusOptimized.plugin_version, "2.4.2")
+        self.assertEqual(MOD.DoubanRankPlusOptimized.plugin_version, "2.4.3")
         f = fixture()
         apis = {api["path"]: api for api in f.plugin.get_api()}
         self.assertEqual(apis["/delete_history"]["auth"], "bear")
@@ -1592,6 +1592,240 @@ class GovernanceTests(unittest.TestCase):
             with patch.object(MOD, "MediaServerChain", return_value=broken_lib):
                 st_out, _ = p2._DoubanRankPlusOptimized__checke_and_add_subscribe(MetaInfo("Outage"), m_out, None, "/movies")
             self.assertEqual(st_out, MOD.Status.SUBSCRIPTION_ADDED)
+
+
+class MovieYearAndTmdbResolutionTests(unittest.TestCase):
+    def test_movie_rolling_window_and_future_unlock_without_affecting_tv(self):
+        # 1. Movie rolling window=1 in 2026 -> allows 2025/2026, blocks 2024 and 2027 (future).
+        now_2026 = datetime.datetime(2026, 12, 11, 17, 0, 0)
+        now_2027 = datetime.datetime(2027, 2, 1, 10, 0, 0)
+
+        for yr, expected_status in (
+            ("2024", MOD.Status.YEAR_NOT_MATCH.value),
+            ("2025", MOD.Status.SUBSCRIPTION_ADDED.value),
+            ("2026", MOD.Status.SUBSCRIPTION_ADDED.value),
+            ("2027", MOD.Status.YEAR_NOT_MATCH.value),
+            ("", MOD.Status.YEAR_UNKNOWN.value),
+        ):
+            f = fixture(MediaType.MOVIE, title=f"Film-{yr or 'none'}")
+            f.plugin._movie_recent_years = 1
+            f.plugin._movie_skip_future = True
+            f.plugin._DoubanRankPlusOptimized__get_rss_info.return_value = [
+                {"title": f"Film-{yr or 'none'}", "year": yr or None, "doubanid": f"9{yr or '0'}"}
+            ]
+            media = f.mediachain.recognize_media.return_value
+            media.title = f"Film-{yr or 'none'}"
+            media.year = yr
+            media.title_year = f"{media.title} ({yr})" if yr else media.title
+            with patch.object(MOD, "current_local_now", return_value=now_2026):
+                f.plugin._DoubanRankPlusOptimized__start_task()
+            rec = f.store["history"][0]
+            self.assertEqual(rec["status"], expected_status, f"year={yr}")
+            if yr == "2027":
+                self.assertEqual(rec.get("future_year"), 2027)
+                # In 2027: history replay alone (empty RSS) does NOT subscribe; live RSS DOES unlock & subscribe!
+                f.plugin._DoubanRankPlusOptimized__get_rss_info.return_value = []
+                with patch.object(MOD, "current_local_now", return_value=now_2027):
+                    f.plugin._DoubanRankPlusOptimized__start_task()
+                self.assertEqual(f.store["history"][0]["status"], MOD.Status.YEAR_NOT_MATCH.value)
+                self.assertEqual(len(f.rows), 0)
+
+                f.plugin._DoubanRankPlusOptimized__get_rss_info.return_value = [
+                    {"title": "Film-2027", "year": "2027", "doubanid": "92027"}
+                ]
+                with patch.object(MOD, "current_local_now", return_value=now_2027):
+                    f.plugin._DoubanRankPlusOptimized__start_task()
+                self.assertEqual(f.store["history"][0]["status"], MOD.Status.SUBSCRIPTION_ADDED.value)
+                self.assertNotIn("future_year", f.store["history"][0])
+                self.assertIn(None, f.rows)
+
+        # 2. Returning TV series with Season 1 premiere year 2011 is NOT blocked by movie_recent_years!
+        f_tv = fixture(MediaType.TV, title="老剧", all_seasons=False)
+        f_tv.plugin._movie_recent_years = 1
+        f_tv.plugin._movie_skip_future = True
+        f_tv.plugin._DoubanRankPlusOptimized__get_rss_info.return_value = [
+            {"title": "老剧", "year": "2026", "doubanid": "8888", "season": 13}
+        ]
+        tv_media = f_tv.mediachain.recognize_media.return_value
+        tv_media.title = "老剧"
+        tv_media.year = "2011"
+        tv_media.season_info = [{"season_number": 13, "episode_count": 10, "air_date": "2026-10-01"}]
+        tv_media.seasons = {13: list(range(1, 11))}
+        with patch.object(MOD, "current_local_now", return_value=now_2026):
+            f_tv.plugin._DoubanRankPlusOptimized__start_task()
+        self.assertEqual(f_tv.store["history"][0]["status"], MOD.Status.SUBSCRIPTION_ADDED.value)
+        self.assertIn(13, f_tv.rows)
+
+        # 3. Malformed / negative movie_recent_years safely defaults to 0.
+        self.assertEqual(MOD.DoubanRankPlusOptimized._DoubanRankPlusOptimized__non_negative_int("-3", 0), 0)
+        self.assertEqual(MOD.DoubanRankPlusOptimized._DoubanRankPlusOptimized__non_negative_int("abc", 0), 0)
+        self.assertEqual(MOD.DoubanRankPlusOptimized._DoubanRankPlusOptimized__non_negative_int("2", 0), 2)
+
+    def test_invisible_format_char_stripped_for_tmdb_lookup(self):
+        f = fixture(MediaType.MOVIE, title="神探之痕迹\u200e")
+        f.plugin._require_tmdb = True
+        tmdb_movie = copy.copy(f.mediachain.recognize_media.return_value)
+        tmdb_movie.title = "神探之痕迹"
+        tmdb_movie.original_title = "神探之痕迹"
+        tmdb_movie.year = "2026"
+        tmdb_movie.media_source = MediaSource.TMDB
+        tmdb_movie.media_id = "1439171"
+        tmdb_movie.tmdb_id = 1439171
+        f.mediachain.recognize_media.side_effect = (
+            lambda **kw: tmdb_movie
+            if kw.get("media_id") == "1439171"
+            or (kw.get("meta") and kw["meta"].name == "神探之痕迹")
+            else None
+        )
+        f.mediachain.search_medias.return_value = [tmdb_movie]
+        f.plugin._DoubanRankPlusOptimized__start_task()
+        self.assertEqual(f.store["history"][0]["status"], MOD.Status.SUBSCRIPTION_ADDED.value)
+        self.assertEqual(f.rows[None]["media_source"], MediaSource.TMDB)
+        self.assertEqual(f.rows[None]["media_id"], "1439171")
+
+    def test_tv_sequel_and_subtitle_resolve_exact_tmdb_season_only(self):
+        def mk_tv(mid, title, orig, year, seasons_spec, source=MediaSource.TMDB):
+            return types.SimpleNamespace(
+                type=MediaType.TV, title=title, original_title=orig, year=year,
+                title_year=f"{title} ({year})", media_source=source, media_id=str(mid),
+                tmdb_id=int(mid) if source == MediaSource.TMDB else None,
+                vote_average=8.0, genre_ids=[], overview="", get_poster_image=lambda: None,
+                season_info=[{"season_number": s, "episode_count": eps, "air_date": f"{sy}-01-01"} for s, eps, sy in seasons_spec],
+                seasons={s: list(range(1, eps + 1)) for s, eps, _ in seasons_spec},
+                season_years={s: sy for s, _, sy in seasons_spec},
+            )
+
+        # Case A: "好搭档2" (2026) -> tmdb:243761 Season 2 ONLY (is_seasons_all=True must NOT add S1!).
+        gp_tmdb = mk_tv("243761", "好搭档", "굿파트너", "2024", [(1, 16, "2024"), (2, 16, "2026")])
+        gp_db = mk_tv("37172392", "好搭档2", "굿파트너2", "2026", [(1, 16, "2026")], MediaSource.Douban)
+        f = fixture(MediaType.TV, title="好搭档2", all_seasons=True)
+        f.plugin._require_tmdb = True
+        f.plugin._DoubanRankPlusOptimized__get_rss_info.return_value = [
+            {"title": "好搭档2", "year": "2026", "doubanid": "37172392"}
+        ]
+        f.mediachain.convert_media_identity.return_value = None
+        f.mediachain.search_medias.side_effect = (
+            lambda meta=None, media_source=None: [gp_tmdb] if meta and meta.name == "好搭档" else [gp_db]
+        )
+        f.mediachain.recognize_media.side_effect = (
+            lambda **kw: gp_tmdb if kw.get("media_id") == "243761"
+            else (gp_db if kw.get("media_id") == "37172392" else None)
+        )
+        f.plugin._DoubanRankPlusOptimized__start_task()
+        self.assertEqual(f.store["history"][0]["status"], MOD.Status.SUBSCRIPTION_ADDED.value)
+        self.assertEqual(set(f.rows.keys()), {2})
+        self.assertEqual((f.rows[2]["media_source"], f.rows[2]["media_id"]), (MediaSource.TMDB, "243761"))
+
+        # Case B: "魔鬼的计谋：死亡重启" (2026, Douban 14 eps) disambiguated from sibling "魔鬼的计谋：B计划" (6 eps) -> tmdb:214582 S3.
+        dp_main = mk_tv("214582", "魔鬼的计谋", "데블스 플랜", "2023", [(1, 12, "2023"), (2, 12, "2025"), (3, 14, "2026")])
+        dp_sib = mk_tv("342270", "魔鬼的计谋：B计划", "데블스플랜 B", "2026", [(1, 6, "2026")])
+        dp_db = mk_tv("37662385", "魔鬼的计谋：死亡重启", "魔鬼的计谋：死亡重启", "2026", [(1, 14, "2026")], MediaSource.Douban)
+        f2 = fixture(MediaType.TV, title="魔鬼的计谋：死亡重启", all_seasons=True)
+        f2.plugin._require_tmdb = True
+        f2.plugin._DoubanRankPlusOptimized__get_rss_info.return_value = [
+            {"title": "魔鬼的计谋：死亡重启", "year": "2026", "doubanid": "37662385"}
+        ]
+        f2.mediachain.convert_media_identity.return_value = None
+        f2.mediachain.search_medias.side_effect = (
+            lambda meta=None, media_source=None: [dp_main, dp_sib] if meta and meta.name == "魔鬼的计谋" else [dp_db]
+        )
+        f2.mediachain.recognize_media.side_effect = (
+            lambda **kw: {"214582": dp_main, "342270": dp_sib, "37662385": dp_db}.get(str(kw.get("media_id") or ""))
+        )
+        f2.plugin._DoubanRankPlusOptimized__start_task()
+        self.assertEqual(f2.store["history"][0]["status"], MOD.Status.SUBSCRIPTION_ADDED.value)
+        self.assertEqual(set(f2.rows.keys()), {3})
+        self.assertEqual(f2.rows[3]["media_id"], "214582")
+
+        # Case C: "奔跑吧·大湾区篇" (2026, Douban 8 eps) with ambiguous main (12 eps) + sibling (3 eps) -> deferred when require_tmdb=True!
+        kr_main = mk_tv("98031", "奔跑吧", "奔跑吧", "2014", [(14, 12, "2026")])
+        kr_sib = mk_tv("239870", "奔跑吧·特别篇", "奔跑吧·特别篇", "2020", [(7, 3, "2026")])
+        kr_db = mk_tv("38993119", "奔跑吧·大湾区篇", "奔跑吧·大湾区篇", "2026", [(1, 8, "2026")], MediaSource.Douban)
+        f3 = fixture(MediaType.TV, title="奔跑吧·大湾区篇", all_seasons=True)
+        f3.plugin._require_tmdb = True
+        f3.plugin._DoubanRankPlusOptimized__get_rss_info.return_value = [
+            {"title": "奔跑吧·大湾区篇", "year": "2026", "doubanid": "38993119"}
+        ]
+        f3.mediachain.convert_media_identity.return_value = None
+        f3.mediachain.search_medias.side_effect = (
+            lambda meta=None, media_source=None: [kr_main, kr_sib] if meta and meta.name == "奔跑吧" else [kr_db]
+        )
+        f3.mediachain.recognize_media.side_effect = (
+            lambda **kw: {"98031": kr_main, "239870": kr_sib, "38993119": kr_db}.get(str(kw.get("media_id") or ""))
+        )
+        f3.plugin._DoubanRankPlusOptimized__start_task()
+        self.assertEqual(f3.store["history"][0]["status"], MOD.Status.IDENTITY_MISMATCH.value)
+        self.assertTrue(f3.store["history"][0].get("awaiting_tmdb"))
+        self.assertEqual(len(f3.rows), 0)
+
+        # Case D: "披荆斩棘2026" without doubanid resolves to TMDB:131040 S6.
+        pj = mk_tv("131040", "披荆斩棘", "披荆斩棘", "2021", [(5, 27, "2025"), (6, 23, "2026")])
+        f4 = fixture(MediaType.TV, title="披荆斩棘2026", all_seasons=True)
+        f4.plugin._require_tmdb = True
+        f4.plugin._DoubanRankPlusOptimized__get_rss_info.return_value = [
+            {"title": "披荆斩棘2026", "year": "2026", "doubanid": None, "mtype": "tv"}
+        ]
+        f4.mediachain.search_medias.side_effect = (
+            lambda meta=None, media_source=None: [pj] if meta and meta.name == "披荆斩棘" else []
+        )
+        f4.mediachain.recognize_media.side_effect = (
+            lambda **kw: pj if kw.get("media_id") == "131040" else None
+        )
+        f4.plugin._DoubanRankPlusOptimized__start_task()
+        self.assertEqual(f4.store["history"][0]["status"], MOD.Status.SUBSCRIPTION_ADDED.value)
+        self.assertEqual(set(f4.rows.keys()), {6})
+        self.assertEqual(f4.rows[6]["media_id"], "131040")
+
+        # Case E: MP convert_media_identity projects Douban "好搭档2" -> TMDB "好搭档" (243761) -> matches S2 ONLY!
+        f5 = fixture(MediaType.TV, title="好搭档2", all_seasons=True)
+        f5.plugin._require_tmdb = True
+        f5.plugin._DoubanRankPlusOptimized__get_rss_info.return_value = [
+            {"title": "好搭档2", "year": "2026", "doubanid": "37172392", "mtype": "tv"}
+        ]
+        f5.mediachain.convert_media_identity.return_value = {"id": "243761"}
+        f5.mediachain.search_medias.return_value = [gp_db]
+        f5.mediachain.recognize_media.side_effect = (
+            lambda **kw: gp_tmdb if kw.get("media_id") == "243761"
+            else (gp_db if kw.get("media_id") == "37172392" else None)
+        )
+        with patch.object(MOD.settings, "RECOGNIZE_SOURCE", "themoviedb", create=True):
+            f5.plugin._DoubanRankPlusOptimized__start_task()
+        self.assertEqual(f5.store["history"][0]["status"], MOD.Status.SUBSCRIPTION_ADDED.value)
+        self.assertEqual(set(f5.rows.keys()), {2})
+        self.assertEqual((f5.rows[2]["media_source"], f5.rows[2]["media_id"]), (MediaSource.TMDB, "243761"))
+
+    def test_require_tmdb_blocks_douban_orphan_then_succeeds_when_tmdb_appears(self):
+        f = fixture(MediaType.TV, title="新剧")
+        f.plugin._require_tmdb = True
+        db_only = copy.copy(f.mediachain.recognize_media.return_value)
+        db_only.title = "新剧"
+        db_only.original_title = "新剧"
+        db_only.year = "2026"
+        db_only.media_source = MediaSource.Douban
+        db_only.media_id = "456"
+        f.mediachain.convert_media_identity.return_value = None
+        f.mediachain.search_medias.return_value = [db_only]
+        f.mediachain.recognize_media.side_effect = lambda **kw: db_only if kw.get("media_id") == "456" else None
+
+        with patch.object(MOD.settings, "RECOGNIZE_SOURCE", "themoviedb", create=True):
+            f.plugin._DoubanRankPlusOptimized__start_task()
+        rec = f.store["history"][0]
+        self.assertEqual(rec["status"], MOD.Status.IDENTITY_MISMATCH.value)
+        self.assertTrue(rec.get("awaiting_tmdb"))
+        self.assertEqual(len(f.rows), 0)
+
+        # Later TMDB adds the show -> retries and creates a clean TMDB subscription (no old_identity conflict).
+        tmdb_new = copy.copy(db_only)
+        tmdb_new.media_source = MediaSource.TMDB
+        tmdb_new.media_id = "99999"
+        tmdb_new.tmdb_id = 99999
+        rec["retry"]["next_retry_at"] = 0
+        f.mediachain.search_medias.return_value = [tmdb_new]
+        f.mediachain.recognize_media.side_effect = lambda **kw: tmdb_new if kw.get("media_id") == "99999" else None
+        f.plugin._DoubanRankPlusOptimized__start_task()
+        self.assertEqual(f.store["history"][0]["status"], MOD.Status.SUBSCRIPTION_ADDED.value)
+        self.assertFalse(f.store["history"][0].get("awaiting_tmdb"))
+        self.assertEqual((f.rows[1]["media_source"], f.rows[1]["media_id"]), (MediaSource.TMDB, "99999"))
 
 
 if __name__ == "__main__":
