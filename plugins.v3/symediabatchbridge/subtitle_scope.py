@@ -339,9 +339,15 @@ def _evaluate(subtitle, video):
     if kind == 'movie':
         # Parent directory alone is never enough: unrelated movie subtitles
         # routinely share a folder.  Require work identity and a meaningful
-        # filename relation (a Subs/ subdirectory is not enough by itself).
+        # filename relation (a Subs/ subdirectory is not enough by itself),
+        # or same-torrent MP-authenticated site-subtitle attribution.
         if same_tmdb and stem_related:
             return True, 'movie_identity'
+        s_hash = _text(_get(subtitle, 'download_hash')).casefold()
+        v_hash = _text(_get(video, 'download_hash')).casefold()
+        if (same_tmdb and same_parent and s_hash and v_hash and s_hash == v_hash
+                and not (s_scope['seasons'] or s_scope['episodes'])):
+            return True, 'movie_download_companion'
         if s_id['title'] and v_id['title'] and s_id['title'] == v_id['title'] and same_parent and stem_related:
             return True, 'movie_filename'
         # A media-less legacy companion is still proven by the same directory

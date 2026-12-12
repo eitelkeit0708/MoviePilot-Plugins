@@ -189,7 +189,34 @@ def process_work(job, config, host, cloud, store, stop):
             pending.append(record.get('next_at', now + 300))
     # A stale top-level done must never hide an arrived unit without its own
     # discharge. Prepared siblings keep the conservative false value.
-    done = bool(units) and all(unit.get('cleanup', {}).get('done') for unit in units)
+    units_done = bool(units) and all(unit.get('cleanup', {}).get('done') for unit in units)
+    shells_done = bool(state.get('shells_cleaned'))
+    if units_done and job.get('state') == 'handed_off' and not shells_done:
+        cleaner = getattr(host, 'delete_empty_batch_shell', None)
+        if callable(cleaner):
+            check_stop(stop)
+            try:
+                host.gate_cloud()
+                for key, target in (
+                    ('staging_shell_done', child_path(config.cd2_staging, job['id'])),
+                    ('holding_shell_done', child_path(child_path(config.cd2_staging, '_空目录清理'), job['id'])),
+                ):
+                    if state.get(key):
+                        continue
+                    removed = cleaner(target, job['id'])
+                    state[key] = True
+                    if removed is False:
+                        state[key + '_skipped'] = 'non_empty'
+                shells_done = bool(state.get('staging_shell_done') and state.get('holding_shell_done'))
+                if shells_done:
+                    state['shells_cleaned'] = True
+            except BridgeError as error:
+                errors.append(str(error))
+                until = max(now + 300, float(getattr(error, 'next_at', 0) or 0))
+                pending.append(until)
+        else:
+            shells_done = True
+    done = units_done and (shells_done or job.get('state') != 'handed_off')
     state.update(done=done, next_at=min(pending) if pending else now + 300)
     if errors:
         state['error'] = '；'.join(dict.fromkeys(errors))[:1000]

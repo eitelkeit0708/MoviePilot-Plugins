@@ -33,7 +33,7 @@ def source_path(path):
     return str(PurePosixPath(str(path or "").replace("\\", "/")))
 
 
-def current_attachment(source, selected_sources, media=None, videos=None):
+def current_attachment(source, selected_sources, media=None, videos=None, *, local=None, download_hash=None):
     """External subtitle attributed to a selected video by the shared matcher.
 
     The legacy two-argument call still works: it builds video candidates from
@@ -64,8 +64,10 @@ def current_attachment(source, selected_sources, media=None, videos=None):
                 candidate = {"local": str(item), "source": str(item)}
             if candidate.get("local") or candidate.get("source"):
                 videos.append(candidate)
-    return subtitle_scope.matches({"local": str(path), "source": str(path),
-                                   "media": media or {}}, videos)
+    sub_candidate = {"local": str(local or path), "source": str(path), "media": media or {}}
+    if download_hash:
+        sub_candidate["download_hash"] = download_hash
+    return subtitle_scope.matches(sub_candidate, videos)
 
 
 def supplementary_directory(source, anchors):
@@ -290,20 +292,23 @@ class MPHost:
             video_candidates.append({
                 'local': target, 'source': source,
                 'history_id': int(value(row, 'id')) if row else None,
+                'download_hash': download_hash,
                 'media': history_media(row) if row else {}})
         excluded_attachments = []
         for source in list(required):
             if PurePosixPath(source).suffix.lower() not in SUBTITLES:
                 continue
             row = newest.get(source)
-            candidate = {'local': source, 'source': source,
+            target = str(value(row, 'dest')) if row and value(row, 'dest') else source
+            candidate = {'local': target, 'source': source,
                          'history_id': int(value(row, 'id')) if row else None,
+                         'download_hash': download_hash,
                          'media': history_media(row) if row else {}}
             if subtitle_scope.matches(candidate, video_candidates):
                 continue
             detail = subtitle_scope.reason(candidate, video_candidates) or 'no_attribution_evidence'
             excluded_attachments.append({
-                'local': str(value(row, 'dest')) if row and value(row, 'dest') else source,
+                'local': target,
                 'source': source,
                 'history_id': int(value(row, 'id')) if row else None,
                 'media': candidate['media'],
@@ -343,7 +348,8 @@ class MPHost:
         attachment_sources = [item['source'] for item in result
                               if PurePosixPath(item['local']).suffix.lower() not in SUBTITLES]
         video_candidates = [{"local": item['local'], "source": item['source'],
-                             "history_id": item['history_id'], "media": item.get('media', {})}
+                             "history_id": item['history_id'], "download_hash": download_hash,
+                             "media": item.get('media', {})}
                             for item in result
                             if PurePosixPath(item['local']).suffix.lower() not in SUBTITLES]
         for source, row in newest.items():
@@ -356,10 +362,12 @@ class MPHost:
                                  'basis': 'supplementary_directory'})
                 continue
             media = history_media(row)
-            candidate = {'local': source, 'source': source,
-                         'history_id': int(value(row, 'id')), 'media': media}
+            dest_local = str(value(row, 'dest') or source)
+            candidate = {'local': dest_local, 'source': source,
+                         'history_id': int(value(row, 'id')), 'download_hash': download_hash, 'media': media}
             if not current_attachment(source, attachment_sources, media=media,
-                                      videos=video_candidates):
+                                      videos=video_candidates, local=dest_local,
+                                      download_hash=download_hash):
                 detail = subtitle_scope.reason(candidate, video_candidates)
                 excluded.append({'history_id': int(value(row, 'id')), 'source': source,
                                  'local': str(value(row, 'dest')), 'date': str(value(row, 'date') or ''),
@@ -559,6 +567,43 @@ class MPHost:
                                                   data={'file_ids': int(identifier(directory_id))})
         if not result or result.get('state') is not True:
             raise Awaiting('空目录回收结果未确认，稍后按原 ID 核对')
+
+    def delete_empty_batch_shell(self, path, batch_id):
+        """Recycle an empty batch staging or retired-holding shell owned exclusively by batch_id.
+
+        Returns True when removed or already absent; False when non-empty (preserved).
+        Never touches active inboxes, staging roots, or non-batch paths.
+        """
+        from .duplicates import Isolation, identifier
+        from .domain import cloud_path
+
+        batch_text = str(batch_id or '')
+        if not batch_text.startswith('symediabatchbridge-') or '/' in batch_text or '..' in batch_text:
+            raise BridgeError('批次标识无效，停止清理空外壳目录', review=True)
+        allowed = {
+            child_path(self.config.cd2_staging, batch_text),
+            child_path(child_path(self.config.cd2_staging, '_空目录清理'), batch_text),
+        }
+        if cloud_path(path) != path or path not in allowed:
+            raise BridgeError('仅允许清理本批次专属空暂存或退役外壳目录', review=True)
+        operations = self._native_operations()
+        if not operations:
+            raise Awaiting('等待原生 115 核对批次空外壳目录')
+        native_path = path[len(self.config.cd2_prefix.rstrip('/')):]
+        operations._validate_operation('get_folder')
+        item = operations.native.get_item(Path(native_path))
+        operations.check()
+        if not item:
+            return True
+        if value(item, 'type') != 'dir' or source_path(value(item, 'path')) != source_path(native_path):
+            raise BridgeError('批次空外壳目录身份不一致，已停止清理', review=True)
+        dir_id = identifier(value(item, 'fileid'))
+        if Isolation(operations.request, None, self.config, self.stop).inventory(dir_id):
+            return False
+        result = operations.request('POST', '/open/ufile/delete', data={'file_ids': int(dir_id)})
+        if not result or result.get('state') is not True:
+            raise Awaiting('批次空外壳回收结果未确认，稍后重试')
+        return True
 
     @contextmanager
     def trace_instant(self, checkpoint):

@@ -652,9 +652,14 @@ class Store:
                 "SELECT body FROM batches WHERE state NOT IN ('cancelled','deleting') "
                 "AND COALESCE(json_array_length(body,'$.work_handoffs'),0)>0 "
                 "AND COALESCE(json_extract(body,'$.inbox_cleanup.next_at'),0)<=? "
-                "AND EXISTS (SELECT 1 FROM json_each(body,'$.work_handoffs') u "
-                "  WHERE json_extract(u.value,'$.phase')='arrived' "
-                "  AND COALESCE(json_extract(u.value,'$.cleanup.done'),0)=0) "
+                "AND (EXISTS (SELECT 1 FROM json_each(body,'$.work_handoffs') u "
+                "    WHERE json_extract(u.value,'$.phase')='arrived' "
+                "    AND COALESCE(json_extract(u.value,'$.cleanup.done'),0)=0) "
+                "  OR (state='handed_off' "
+                "    AND COALESCE(json_extract(body,'$.inbox_cleanup.done'),0)=0 "
+                "    AND COALESCE(json_extract(body,'$.inbox_cleanup.shells_cleaned'),0)=0 "
+                "    AND NOT EXISTS (SELECT 1 FROM json_each(body,'$.work_handoffs') u "
+                "      WHERE COALESCE(json_extract(u.value,'$.cleanup.done'),0)=0))) "
                 "ORDER BY COALESCE(json_extract(body,'$.inbox_cleanup.next_at'),0),updated,id LIMIT 3",
                 (time.time(),))]
 

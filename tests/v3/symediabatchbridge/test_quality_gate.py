@@ -1477,3 +1477,174 @@ def test_t13_circuit_breaker_caching_immediate_partial_cleanup_and_defer_overrid
     part_notices = [n for n in store.pending_notices() if n["batch"] == j_part["id"]]
     assert len(part_notices) == 2
     assert part_notices[0]["scope"] != part_notices[1]["scope"]
+
+
+def test_t14_movie_site_subtitles_and_batch_shell_cleanup(modules, config_values, tmp_path):
+    import pytest
+
+    config_values["cleanup_inbox"] = True
+    config = modules.domain.Config.parse(config_values)
+    store = modules.store.Store(tmp_path / "data")
+    scope = modules.subtitle_scope
+
+    # 1. Movie site-downloaded external subtitles (different group stem, same download_hash + same TMDB + same parent)
+    dl_hash = "869071d611a1b5d8d2d61ef8c6d061dfc933819c"
+    movie_media = {"title": "海啸奇迹", "type": "电影", "year": "2012", "media_source": "themoviedb", "media_id": "80278"}
+    video = {
+        "local": "/tmp/completetemp/电影/外语电影/海啸奇迹 (2012) {tmdb-80278}/海啸奇迹.2012.1080p.BluRay.REMUX.AVC.DTS-HD.MA.5.1-HDH.mkv",
+        "source": "/tmp/complete/电影/外语电影/The.Impossible.2012.REMUX-HDH/The.Impossible.2012.REMUX-HDH.mkv",
+        "download_hash": dl_hash,
+        "media": movie_media,
+    }
+    site_sub = {
+        "local": "/tmp/completetemp/电影/外语电影/海啸奇迹 (2012) {tmdb-80278}/海啸奇迹.2012.1080p.BluRay.x264-beAst.default.chi.zh-cn.srt",
+        "source": "/tmp/complete/电影/外语电影/The.Impossible.2012.REMUX-HDH/[MT]The.Impossible.2012.x264-beAst.chs.srt",
+        "download_hash": dl_hash,
+        "media": movie_media,
+    }
+    ev = scope.evidence(site_sub, [video])
+    assert ev["matched"] is True and ev["basis"] == "movie_download_companion"
+    assert modules.host.current_attachment(
+        site_sub["source"], [video["source"]], media=movie_media, videos=[video],
+        local=site_sub["local"], download_hash=dl_hash,
+    ) is True
+
+    # Safety: same parent & same TMDB WITHOUT matching download_hash still rejected!
+    no_hash_other = {**site_sub, "download_hash": ""}
+    assert scope.reason(no_hash_other, [video]) == "no_attribution_evidence"
+
+    # Safety: same download_hash but DIFFERENT TMDB id still rejected!
+    wrong_tmdb = {**site_sub, "media": {**movie_media, "media_id": "99999"}}
+    assert scope.reason(wrong_tmdb, [video]) == "media_identity_conflict"
+
+    # Safety: same download_hash & TMDB but TV episode token in subtitle filename still rejected!
+    tv_token_sub = {
+        **site_sub,
+        "local": "/tmp/completetemp/电影/外语电影/海啸奇迹 (2012) {tmdb-80278}/海啸奇迹.S01E01.srt",
+        "source": "/tmp/complete/电影/外语电影/The.Impossible.2012.REMUX-HDH/Show.S01E01.srt",
+    }
+    assert scope.reason(tv_token_sub, [video]) == "no_attribution_evidence"
+
+    # 2. Batch staging & retired-holding empty shell cleanup + retry + legacy non-reselection
+    job = store.observe(
+        instance="SymediaBatchBridge", download_hash="d" * 40, downloader="qbit",
+        title="壳清理测试", history_id=980, routing=config.routing(), cleanup_local=False,
+        media={"title": "壳清理测试", "type": "电影", "media_source": "themoviedb", "media_id": "77701"},
+        handoff_layout="work",
+    )
+    staging_shell = f"{config.cd2_staging}/{job['id']}"
+    holding_shell = f"{config.cd2_staging}/_空目录清理/{job['id']}"
+    job.update(
+        state="handed_off",
+        handed_off_at=time.time() - 600,
+        work_handoffs=[{
+            "source": f"{staging_shell}/电影/华语电影/壳清理测试 (2026) {{tmdb-77701}}",
+            "destination": f"{config.inbox}/壳清理测试 (2026) {{tmdb-77701}}",
+            "prefix": "电影/华语电影/壳清理测试 (2026) {tmdb-77701}",
+            "id": "123456789",
+            "tmdbid": "77701",
+            "files": [{"relative": "a.mkv", "sha1": "a" * 40, "size": 10, "local": "/tmp/a.mkv"}],
+            "phase": "arrived",
+            "cleanup": {
+                "source": f"{config.inbox}/壳清理测试 (2026) {{tmdb-77701}}",
+                "id": "123456789",
+                "interval": 300,
+                "phase": "recycled",
+                "done": True,
+            },
+        }],
+        files=[{"relative": "电影/华语电影/壳清理测试 (2026) {tmdb-77701}/a.mkv", "sha1": "a" * 40, "size": 10, "local": "/tmp/a.mkv"}],
+        inbox_cleanup={"done": False, "next_at": 0},
+    )
+    store.save(job)
+    assert [j["id"] for j in store.work_cleanup_jobs()] == [job["id"]]
+
+    # Legacy handed_off batch with inbox_cleanup.done=True is NOT picked up by work_cleanup_jobs
+    legacy_job = store.observe(
+        instance="SymediaBatchBridge", download_hash="e" * 40, downloader="qbit",
+        title="历史批次", history_id=981, routing=config.routing(), cleanup_local=False,
+        media={"title": "历史批次", "type": "电影", "media_source": "themoviedb", "media_id": "77702"},
+        handoff_layout="work",
+    )
+    legacy_job.update(
+        state="handed_off",
+        work_handoffs=[{**job["work_handoffs"][0], "id": "223456789"}],
+        inbox_cleanup={"done": True, "next_at": 0},
+    )
+    store.save(legacy_job)
+    assert [j["id"] for j in store.work_cleanup_jobs()] == [job["id"]]
+
+    # Transient Awaiting on 2nd shell (holding_shell) saves 1st shell progress & retries cleanly
+    calls = []
+    fail_holding_once = {"fail": True}
+
+    class ShellHost:
+        def gate_cloud(self):
+            pass
+
+        def delete_empty_batch_shell(self, path, batch_id):
+            calls.append((path, batch_id))
+            if path == holding_shell and fail_holding_once["fail"]:
+                fail_holding_once["fail"] = False
+                raise modules.domain.Awaiting("115 暂不可用")
+            return True
+
+    from app.plugins.symediabatchbridge import housekeeping
+
+    housekeeping.process_work(store.get(job["id"]), config, ShellHost(), FakeCloud(), store, Event())
+    mid = store.get(job["id"])
+    assert mid["inbox_cleanup"]["staging_shell_done"] is True
+    assert not mid["inbox_cleanup"].get("holding_shell_done")
+    assert mid["inbox_cleanup"]["done"] is False
+
+    # Advance next_at to due and run second tick -> skips staging_shell, deletes holding_shell, finishes done=True
+    mid["inbox_cleanup"]["next_at"] = 0
+    store.save(mid)
+    assert [j["id"] for j in store.work_cleanup_jobs()] == [job["id"]]
+    housekeeping.process_work(store.get(job["id"]), config, ShellHost(), FakeCloud(), store, Event())
+    done_job = store.get(job["id"])
+    assert done_job["inbox_cleanup"]["holding_shell_done"] is True
+    assert done_job["inbox_cleanup"]["shells_cleaned"] is True
+    assert done_job["inbox_cleanup"]["done"] is True
+    assert calls == [(staging_shell, job["id"]), (holding_shell, job["id"]), (holding_shell, job["id"])]
+    assert store.work_cleanup_jobs() == []
+
+    # Non-empty shell returns False -> preserved & marked done without infinite loop
+    job_ne = store.observe(
+        instance="SymediaBatchBridge", download_hash="f" * 40, downloader="qbit",
+        title="非空壳测试", history_id=982, routing=config.routing(), cleanup_local=False,
+        media={"title": "非空壳测试", "type": "电影", "media_source": "themoviedb", "media_id": "77703"},
+        handoff_layout="work",
+    )
+    job_ne.update(
+        state="handed_off",
+        work_handoffs=[{
+            **job["work_handoffs"][0],
+            "source": f"{config.cd2_staging}/{job_ne['id']}/电影/华语电影/壳清理测试 (2026) {{tmdb-77701}}",
+            "id": "323456789",
+        }],
+        files=job["files"],
+        inbox_cleanup={"done": False, "next_at": 0},
+    )
+    store.save(job_ne)
+
+    class NonEmptyHost:
+        def gate_cloud(self):
+            pass
+
+        def delete_empty_batch_shell(self, path, _batch_id):
+            return False if path.endswith(job_ne["id"]) and "_空目录清理" not in path else True
+
+    housekeeping.process_work(store.get(job_ne["id"]), config, NonEmptyHost(), FakeCloud(), store, Event())
+    done_ne = store.get(job_ne["id"])
+    assert done_ne["inbox_cleanup"]["staging_shell_done_skipped"] == "non_empty"
+    assert done_ne["inbox_cleanup"]["shells_cleaned"] is True
+    assert done_ne["inbox_cleanup"]["done"] is True
+
+    # 3. Security boundary on MPHost.delete_empty_batch_shell: refuses inbox / staging root / foreign batch
+    mp_host = modules.host.MPHost(config, chain=object(), extensions=(".mkv",))
+    for bad_path in (config.inbox, config.cd2_staging, f"{config.cd2_staging}/_空目录清理", f"{config.cd2_staging}/symediabatchbridge-other"):
+        with pytest.raises(modules.domain.BridgeError) as ei:
+            mp_host.delete_empty_batch_shell(bad_path, job["id"])
+        assert ei.value.review is True
+
