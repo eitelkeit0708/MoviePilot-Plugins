@@ -45,7 +45,7 @@ import re
 SUBTITLES = {'.srt', '.ass', '.ssa', '.sub', '.idx', '.sup', '.vtt'}
 
 _TV_TYPES = {'tv', 'series', 'show', '电视剧', '剧集', '电视', '动漫', '动画',
-             'anime', '综艺', 'documentary', '纪录片'}
+             'anime', '综艺', '国产综艺', '外语综艺', 'documentary', '纪录片'}
 _MOVIE_TYPES = {'movie', 'film', '电影', '影片'}
 _SUBTITLE_DIRS = {'sub', 'subs', 'subtitle', 'subtitles', '字幕', '字幕组'}
 _LANGUAGE_TAGS = {

@@ -1648,3 +1648,223 @@ def test_t14_movie_site_subtitles_and_batch_shell_cleanup(modules, config_values
             mp_host.delete_empty_batch_shell(bad_path, job["id"])
         assert ei.value.review is True
 
+
+def test_split_variety_categories_and_legacy_disambiguation(modules, config_values, tmp_path, monkeypatch):
+    """Split 国产综艺/外语综艺 categories classify cleanly and disambiguate legacy 综艺 / reused cat_id."""
+    import sys
+    import types
+    from enum import Enum
+
+    config = modules.domain.Config.parse(config_values)
+    qg = modules.quality_gate
+    subtitle_scope = modules.subtitle_scope
+
+    # 1. Direct split-variety parent dirs classify as TV even without a TvShows ancestor or SxxExx stem
+    strm_root = tmp_path / "split_variety_strm"
+    cn_dir = strm_root / "国产综艺" / "哈哈哈哈哈·特别篇 (2026) {tmdb-344809}"
+    kr_dir = strm_root / "外语综艺" / "恋爱兄妹 (2024) {tmdb-247085}"
+    cn_dir.mkdir(parents=True)
+    kr_dir.mkdir(parents=True)
+    (cn_dir / "pilot.strm").write_text("/remote/a.mkv", encoding="utf-8")
+    (kr_dir / "pilot.strm").write_text("/remote/b.mkv", encoding="utf-8")
+    assert qg._classify_work_dir_media_type(cn_dir, roots=(strm_root,)) == "电视剧"
+    assert qg._classify_work_dir_media_type(kr_dir, roots=(strm_root,)) == "电视剧"
+    assert "国产综艺" in subtitle_scope._TV_TYPES and "外语综艺" in subtitle_scope._TV_TYPES
+
+    # 2. Real MP3 V3.3.3 rev-2 split policy: legacy.tv.d518cdd8faf09ff0 was renamed 综艺 -> 国产综艺,
+    #    custom.tv.foreign_variety = 外语综艺, and 综艺 no longer exists in policy.categories.
+    class FakeMediaType(Enum):
+        MOVIE = "电影"
+        TV = "电视剧"
+
+    class FakeCat:
+        def __init__(self, cid, name, media_type="电视剧"):
+            self.id = cid
+            self.name = name
+            self.path = (name,)
+            self.media_type = media_type
+
+    split_cats = [
+        FakeCat("legacy.tv.d518cdd8faf09ff0", "国产综艺"),
+        FakeCat("custom.tv.foreign_variety", "外语综艺"),
+    ]
+    unsplit_cats = [
+        FakeCat("legacy.tv.d518cdd8faf09ff0", "综艺"),
+    ]
+    policy_holder = {"cats": split_cats}
+
+    fake_cat_schema = types.ModuleType("app.schemas.category")
+    fake_cat_schema.ClassificationSelection = lambda **kw: types.SimpleNamespace(**kw)
+    fake_cat_schema.ClassificationResult = lambda **kw: types.SimpleNamespace(**kw)
+    monkeypatch.setitem(sys.modules, "app.schemas.category", fake_cat_schema)
+
+    fake_ref_mod = types.ModuleType("app.application.classification.reference")
+    fake_ref_mod.classification_category_resolver_snapshot = lambda: types.SimpleNamespace(
+        _active_policy=lambda: types.SimpleNamespace(categories=policy_holder["cats"])
+    )
+    monkeypatch.setitem(sys.modules, "app.application.classification.reference", fake_ref_mod)
+
+    fake_rules_mod = types.ModuleType("app.application.rules")
+
+    def _groups_for_media(media, group_names):
+        cat = getattr(media, "category", "")
+        return [g for g in group_names if g == cat]
+
+    fake_rules_mod.RuleHelper = lambda: types.SimpleNamespace(get_rule_group_by_media=_groups_for_media)
+    monkeypatch.setitem(sys.modules, "app.application.rules", fake_rules_mod)
+    monkeypatch.setattr(sys.modules["app.schemas.types"], "MediaType", FakeMediaType, raising=False)
+    monkeypatch.setattr(sys.modules["app.sdk.media"], "TorrentInfo", lambda **kw: types.SimpleNamespace(pri_order=0, **kw), raising=False)
+
+    tmdb_calls = []
+
+    class FakeTmdbChain:
+        def tmdb_info(self, tmdbid=None, mtype=None):
+            tmdb_calls.append((tmdbid, mtype))
+            if tmdbid == 247085:
+                return {"origin_country": ["KR"], "original_language": "ko"}
+            if tmdbid == 344809:
+                return {"origin_country": ["CN"], "original_language": "zh"}
+            return {}
+
+    fake_tmdb_mod = types.ModuleType("app.chain.tmdb")
+    fake_tmdb_mod.TmdbChain = FakeTmdbChain
+    monkeypatch.setitem(sys.modules, "app.chain.tmdb", fake_tmdb_mod)
+
+    mp_host = modules.host.MPHost(config, chain=object(), extensions=(".mkv", ".strm"))
+    seen_categories = []
+
+    def _variety_filter(_groups, torrents, mediainfo=None):
+        cat = getattr(mediainfo, "category", "")
+        seen_categories.append((cat, getattr(mediainfo, "original_language", "")))
+        for t in torrents:
+            if cat == "国产综艺" and "-HHWEB" in t.title:
+                t.pri_order = 100
+                return [t]
+            if cat == "外语综艺" and ("-MWeb" in t.title or "-UBWEB" in t.title):
+                t.pri_order = 95
+                return [t]
+            if cat == "综艺":
+                t.pri_order = 90
+                return [t]
+        return []
+
+    fake_sc = types.SimpleNamespace(filter_torrents=_variety_filter)
+    monkeypatch.setattr(mp_host, "_scoring_context", lambda: (fake_sc, ["国产综艺", "外语综艺"]))
+
+    # A/B: Post-split domestic & foreign variety score directly with zero TMDB lookup
+    assert mp_host.score_media_candidate(
+        "HaHaHaHaHa.S01E03.2160p.TX.WEB-DL-HHWEB.mkv",
+        {"type": "电视剧", "category": "国产综艺", "media_category_id": "legacy.tv.d518cdd8faf09ff0"},
+    ) == 100
+    assert seen_categories[-1] == ("国产综艺", "zh")
+
+    assert mp_host.score_media_candidate(
+        "My.Siblings.Romance.S02E05.1080p.friDay.WEB-DL-MWeb.mkv",
+        {"type": "电视剧", "category": "外语综艺", "media_category_id": "custom.tv.foreign_variety"},
+    ) == 95
+    assert seen_categories[-1] == ("外语综艺", "")
+    assert tmdb_calls == []
+
+    # C: Pre-split foreign variety carrying reused legacy.tv.d518cdd8faf09ff0 + category="综艺"
+    #    MUST disambiguate to 外语综艺 (NOT 国产综艺!) and cache the TMDB lookup.
+    legacy_kr_ctx = {
+        "type": "电视剧",
+        "category": "综艺",
+        "media_category_id": "legacy.tv.d518cdd8faf09ff0",
+        "media_source": "themoviedb",
+        "media_id": "247085",
+    }
+    assert mp_host.score_media_candidate("My.Siblings.Romance.S02E05.1080p.WEB-DL-MWeb.strm", legacy_kr_ctx) == 95
+    assert mp_host.score_media_candidate("My.Siblings.Romance.S02E04.1080p.WEB-DL-UBWEB.mkv", legacy_kr_ctx) == 95
+    assert seen_categories[-1] == ("外语综艺", "")
+    assert tmdb_calls == [(247085, FakeMediaType.TV)]
+
+    # D: Legacy /TvShows/综艺/ directory fallback for domestic variety resolves to 国产综艺
+    legacy_cn_ctx = {
+        "type": "电视剧",
+        "category": "综艺",
+        "media_source": "themoviedb",
+        "media_id": "344809",
+    }
+    assert mp_host.score_media_candidate("HaHaHaHaHa.S01E03.2160p.WEB-DL-HHWEB.strm", legacy_cn_ctx) == 100
+    assert seen_categories[-1] == ("国产综艺", "zh")
+
+    # E: Unresolvable legacy 综艺 (no origin metadata, TMDB miss) fails open (None) instead of mis-scoring as 国产综艺
+    assert mp_host.score_media_candidate(
+        "Unknown.Variety.S01E01.1080p.WEB-DL-MWeb.mkv",
+        {"type": "电视剧", "category": "综艺", "media_category_id": "legacy.tv.d518cdd8faf09ff0", "media_source": "themoviedb", "media_id": "999999"},
+    ) is None
+
+    # F: Mismatched pair (fresh category="外语综艺" with stale cat_id="legacy.tv.d518cdd8faf09ff0") obeys 外语综艺
+    assert mp_host.score_media_candidate(
+        "My.Siblings.Romance.S02E03.1080p.WEB-DL-MWeb.mkv",
+        {"type": "电视剧", "category": "外语综艺", "media_category_id": "legacy.tv.d518cdd8faf09ff0"},
+    ) == 95
+    assert seen_categories[-1] == ("外语综艺", "")
+
+    # G: Backward compatibility when host policy still uses single unsplit "综艺"
+    policy_holder["cats"] = unsplit_cats
+    monkeypatch.setattr(mp_host, "_scoring_context", lambda: (fake_sc, ["综艺"]))
+    before_calls = len(tmdb_calls)
+    assert mp_host.score_media_candidate(
+        "Any.Variety.S01E01.1080p.WEB-DL-MWeb.mkv",
+        {"type": "电视剧", "category": "综艺", "media_category_id": "legacy.tv.d518cdd8faf09ff0"},
+    ) == 90
+    assert len(tmdb_calls) == before_calls
+
+    # 3. _collect_recent_handoff_baselines must NOT let stale sibling 综艺 / legacy.tv ID overwrite fresh 外语综艺
+    class FakeStore:
+        def recent_handed_off(self, _since):
+            return [{
+                "id": "job-old",
+                "handed_off_at": 1000.0,
+                "routing": {},
+                "media": {
+                    "title": "恋爱兄妹",
+                    "type": "电视剧",
+                    "category": "综艺",
+                    "media_category_id": "legacy.tv.d518cdd8faf09ff0",
+                    "media_source": "themoviedb",
+                    "media_id": "247085",
+                },
+                "media_files": [],
+                "files": [{"relative": "电视剧/综艺/恋爱兄妹 (2024) {tmdb-247085}/Season 2/My.Siblings.Romance.S02E05.1080p-MWeb.mkv"}],
+            }]
+
+    captured_ctxs = []
+
+    def _record_scorer(_name, ctx):
+        captured_ctxs.append(dict(ctx))
+        return 95
+
+    qg._collect_recent_handoff_baselines(
+        FakeStore(),
+        {"id": "job-new"},
+        tupei=False,
+        mtype="电视剧",
+        media_source="themoviedb",
+        media_id="247085",
+        scorer=_record_scorer,
+        default_ctx={"type": "电视剧", "category": "外语综艺", "media_category_id": "custom.tv.foreign_variety"},
+    )
+    assert len(captured_ctxs) == 1
+    assert captured_ctxs[0].get("category") == "外语综艺"
+    assert captured_ctxs[0].get("media_category_id") == "custom.tv.foreign_variety"
+
+    # Even when default_ctx has only category="外语综艺" without media_category_id, stale sibling cat_id must NOT bleed through
+    captured_ctxs.clear()
+    qg._collect_recent_handoff_baselines(
+        FakeStore(),
+        {"id": "job-new"},
+        tupei=False,
+        mtype="电视剧",
+        media_source="themoviedb",
+        media_id="247085",
+        scorer=_record_scorer,
+        default_ctx={"type": "电视剧", "category": "外语综艺"},
+    )
+    assert len(captured_ctxs) == 1
+    assert captured_ctxs[0].get("category") == "外语综艺"
+    assert not captured_ctxs[0].get("media_category_id")
+
+

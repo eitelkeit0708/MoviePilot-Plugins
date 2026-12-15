@@ -2,11 +2,13 @@
 
 from collections import Counter, deque
 from dataclasses import is_dataclass, replace
+import datetime
+from email.utils import parsedate_to_datetime
 import os
 from pathlib import Path
 import re
 from types import SimpleNamespace
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from app.application.subscription.delete import SubscribeDeletionActor
 from app.application.subscription.mutation import SubscriptionActor
@@ -64,7 +66,8 @@ _MOVIE_DIR_TOKENS = {
 }
 _TV_DIR_TOKENS = {
     "tvshows", "tvshow", "tv", "updatingshows", "series", "电视剧", "剧集",
-    "国产剧", "欧美剧", "日韩剧", "日剧", "韩剧", "港台剧", "日漫", "国漫", "日番", "欧美漫", "动画剧集", "综艺",
+    "国产剧", "欧美剧", "日韩剧", "日剧", "韩剧", "港台剧", "日漫", "国漫", "日番", "欧美漫", "动画剧集",
+    "综艺", "国产综艺", "外语综艺",
 }
 _IDENTITY_TAG_RE = re.compile(
     r"[\{\[]\s*(?P<source>tmdbid|tmdb|doubanid|douban)\s*[:=\-]\s*(?P<id>\d+)\s*[\}\]]",
@@ -1017,3 +1020,521 @@ def apply_same_group_affinity(contexts: List[Any], preferred_group: Optional[str
     if filtered and len(filtered) < len(contexts):
         return filtered
     return None
+
+
+_EDITION_YEAR_RE = re.compile(r"(?<!\d)(19[5-9]\d|20[0-3]\d)(?![A-Za-z0-9])")
+_SUBTITLE_YEAR_RANGE_RE = re.compile(r"(?<!\d)(?:18|19|20)\d{2}\s*[-~～—–]\s*(?:19|20)\d{2}(?!\d)")
+_SUBTITLE_NON_EDITION_YEAR_CUE_RE = re.compile(
+    r"(?:修复|重映|重制|复刻|重发|蓝光|4K|UHD|纪念|典藏|收藏|奥斯卡|戛纳|威尼斯|柏林|金像|金马|金球|获奖|入围|百强|TOP|致敬|周年)",
+    re.IGNORECASE,
+)
+_SUBTITLE_SYNOPSIS_CUT_RE = re.compile(
+    r"(?:简介|剧情|故事|导演|主演|编剧|类型|类别|原著|改编|又名\s*[:：])"
+)
+_TITLE_NORM_RE = re.compile(r"[\W_]+")
+_TITLE_STRONG_SPLIT_RE = re.compile(r"[/\\【】\[\]|｜]+")
+_TITLE_LEADING_TAG_RE = re.compile(
+    r"^(?:美剧|韩剧|日剧|国产剧|港台剧|泰剧|英剧|陆剧|台剧|动漫|动画|番剧|综艺|纪录片|剧集|电视剧)\s*[:：]\s*"
+)
+_TITLE_TRAILING_SCOPE_RE = re.compile(
+    r"(?:\s*(?:第[0-9一二三四五六七八九十百]+[季集话話]|全\s*\d+\s*[集话話]|S\d{1,3}(?:E\d{1,4})?).*)$",
+    re.IGNORECASE,
+)
+_INLINE_TITLE_BRACKET_RE = re.compile(r"[\[【]([^\[\]【】]{2,200})[\]】]\s*$")
+_MIN_VALID_PUBDATE = datetime.date(2000, 1, 1)
+_PREMIERE_GRACE_DAYS = 21
+_PREMIERE_EXACT_YEAR_GRACE_DAYS = 120
+_SEASON_YEAR_GRACE_DAYS = 45
+_MOVIE_RELEASE_GRACE_DAYS = 180
+_MOVIE_EXACT_YEAR_GRACE_DAYS = 365
+_REMAKE_PROBE_CACHE_TTL = 900.0
+_REMAKE_PROBE_CACHE_MAX = 256
+
+
+def _norm_title(value: Any) -> str:
+    return _TITLE_NORM_RE.sub("", str(value or "")).upper()
+
+
+def _parse_date_only(value: Any) -> Optional[datetime.date]:
+    if value is None:
+        return None
+    parsed: Optional[datetime.date] = None
+    if isinstance(value, datetime.datetime):
+        parsed = value.date()
+    elif isinstance(value, datetime.date):
+        parsed = value
+    else:
+        raw = str(value).strip()
+        if not raw:
+            return None
+        m = re.match(r"^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})", raw)
+        if m:
+            try:
+                parsed = datetime.date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+            except ValueError:
+                return None
+        if parsed is None:
+            try:
+                iso = raw[:-1] + "+00:00" if raw.endswith(("Z", "z")) else raw
+                parsed = datetime.datetime.fromisoformat(iso).date()
+            except ValueError:
+                pass
+        if parsed is None:
+            try:
+                parsed = parsedate_to_datetime(raw).date()
+            except (TypeError, ValueError, IndexError):
+                return None
+    # Ignore Epoch-0 (1970-01-01) and placeholder timestamps emitted by broken indexers.
+    if parsed is None or parsed < _MIN_VALID_PUBDATE:
+        return None
+    return parsed
+
+
+def _collect_media_valid_years(media: Any) -> Set[int]:
+    years: Set[int] = set()
+    raw_candidates: List[Any] = [
+        getattr(media, "year", None),
+        getattr(media, "first_air_date", None),
+        getattr(media, "release_date", None),
+        getattr(media, "last_air_date", None),
+    ]
+    season_years = getattr(media, "season_years", None)
+    if isinstance(season_years, dict):
+        raw_candidates.extend(season_years.values())
+    for raw in raw_candidates:
+        text = str(raw or "").strip()[:4]
+        if len(text) == 4 and text.isdigit():
+            y = int(text)
+            if 1900 <= y <= 2099:
+                years.add(y)
+    return years
+
+
+def _build_valid_year_window(valid_years: Set[int]) -> Set[int]:
+    return {y + delta for y in valid_years for delta in (-1, 0, 1)}
+
+
+def _effective_subtitle_text(torrent: Any) -> str:
+    """Return torrent description, supplemented by trailing inline [subtitle] from torrent.title when present."""
+    desc = str(getattr(torrent, "description", None) or "").strip()
+    title = str(getattr(torrent, "title", None) or "").strip()
+    if desc:
+        return desc
+    m = _INLINE_TITLE_BRACKET_RE.search(title)
+    return m.group(1).strip() if m else ""
+
+
+def _extract_subtitle_edition_years(description: str, primary_titles_raw: Iterable[Any]) -> List[int]:
+    """Extract explicit edition/release years from subtitle headers and year slots, ignoring synopsis, bitrates, restoration/award/memorial years, and title years."""
+    if not description:
+        return []
+    title_years: Set[int] = set()
+    for title in primary_titles_raw:
+        for match in _EDITION_YEAR_RE.finditer(str(title or "")):
+            title_years.add(int(match.group(1)))
+    parts = re.split(r"[|｜]", str(description))
+    found: List[int] = []
+    if parts:
+        hdr_clean = _SUBTITLE_SYNOPSIS_CUT_RE.split(parts[0], maxsplit=1)[0]
+        hdr_clean = _SUBTITLE_YEAR_RANGE_RE.sub(" ", hdr_clean)
+        for match in _EDITION_YEAR_RE.finditer(hdr_clean):
+            after = hdr_clean[match.end():match.end() + 2]
+            if after.startswith("年代"):
+                continue
+            ctx_slice = hdr_clean[max(0, match.start() - 16):min(len(hdr_clean), match.end() + 16)]
+            if _SUBTITLE_NON_EDITION_YEAR_CUE_RE.search(ctx_slice):
+                continue
+            y = int(match.group(1))
+            if y not in title_years:
+                found.append(y)
+    for idx in range(1, min(4, len(parts))):
+        s = parts[idx].strip()
+        if re.fullmatch(r"(?:19[5-9]\d|20[0-3]\d)", s):
+            prev_seg = parts[idx - 1].strip() if idx - 1 >= 0 else ""
+            next_seg = parts[idx + 1].strip() if idx + 1 < len(parts) else ""
+            if _SUBTITLE_NON_EDITION_YEAR_CUE_RE.search(prev_seg) or _SUBTITLE_NON_EDITION_YEAR_CUE_RE.search(next_seg):
+                continue
+            y = int(s)
+            if y not in title_years:
+                found.append(y)
+    return found
+
+
+def _has_exact_primary_title_evidence(
+    primary_titles_raw: Iterable[Any],
+    meta: Any,
+    torrent: Any,
+) -> bool:
+    """Return True only when torrent title or subtitle header contains an exact structural segment of target's primary title."""
+    prim_norms = {_norm_title(t) for t in primary_titles_raw if _norm_title(t)}
+    if not prim_norms:
+        return False
+    meta_norms = {
+        _norm_title(getattr(meta, "cn_name", None)),
+        _norm_title(getattr(meta, "en_name", None)),
+    } - {""}
+    if meta_norms & prim_norms:
+        return True
+    sources: List[str] = []
+    title = str(getattr(torrent, "title", None) or "").strip()
+    if title:
+        sources.append(title)
+    sub_text = _effective_subtitle_text(torrent)
+    if sub_text:
+        sources.append(re.split(r"[|｜]", sub_text, maxsplit=1)[0])
+    for text in sources:
+        for chunk in _TITLE_STRONG_SPLIT_RE.split(text):
+            cleaned = chunk.strip()
+            if not cleaned:
+                continue
+            variants = {cleaned}
+            no_tag = _TITLE_LEADING_TAG_RE.sub("", cleaned).strip()
+            if no_tag:
+                variants.add(no_tag)
+            for v in list(variants):
+                no_scope = _TITLE_TRAILING_SCOPE_RE.sub("", v).strip()
+                if no_scope:
+                    variants.add(no_scope)
+                for tok in re.split(r"\s+", v):
+                    if tok:
+                        variants.add(tok)
+                        tok_no_scope = _TITLE_TRAILING_SCOPE_RE.sub("", tok).strip()
+                        if tok_no_scope:
+                            variants.add(tok_no_scope)
+            for v in variants:
+                n = _norm_title(v)
+                if n and n in prim_norms:
+                    return True
+    return False
+
+
+def _match_source_is_imdb(ctx: Any) -> bool:
+    ms = getattr(ctx, "match_source", None)
+    if ms is None:
+        return False
+    imdb_enum = getattr(MediaSource, "IMDb", None) or getattr(MediaSource, "IMDB", None)
+    if imdb_enum is not None and ms == imdb_enum:
+        return True
+    val = getattr(ms, "value", ms)
+    return str(val or "").strip().lower() in ("imdb", "mediasource.imdb")
+
+
+def _has_explicit_identity_binding(
+    meta: Any,
+    target_identity: Tuple[Any, Any],
+    *,
+    mtype: Optional[MediaType] = None,
+) -> bool:
+    if not all(target_identity):
+        return False
+    if mtype is not None:
+        meta_type = getattr(meta, "type", None)
+        if meta_type not in (None, MediaType.UNKNOWN, mtype):
+            return False
+    meta_identity = resolve_media_identity(media=meta)
+    if all(meta_identity) and meta_identity == target_identity:
+        return True
+    if target_identity[0] == MediaSource.TMDB:
+        tmdbid = getattr(meta, "tmdbid", None)
+        if tmdbid is not None and str(tmdbid).strip() == str(target_identity[1]):
+            return True
+    return False
+
+
+def _tv_premiere_floor(
+    media: Any,
+    meta: Any,
+    valid_years: Set[int],
+    *,
+    has_matching_meta_year: bool = False,
+) -> Optional[Tuple[datetime.date, str]]:
+    """Compute the earliest plausible publication date for a TV candidate (returns None if unknown or Season 0)."""
+    begin_season = getattr(meta, "begin_season", None)
+    end_season = getattr(meta, "end_season", None)
+    if begin_season == 0:
+        return None
+    premiere_grace = _PREMIERE_EXACT_YEAR_GRACE_DAYS if has_matching_meta_year else _PREMIERE_GRACE_DAYS
+    season_grace = _PREMIERE_EXACT_YEAR_GRACE_DAYS if has_matching_meta_year else _SEASON_YEAR_GRACE_DAYS
+    floors: List[Tuple[datetime.date, str]] = []
+    first_air = _parse_date_only(getattr(media, "first_air_date", None) or getattr(media, "release_date", None))
+    if first_air is not None:
+        floors.append((first_air - datetime.timedelta(days=premiere_grace), f"首播日 {first_air.isoformat()}"))
+    elif valid_years:
+        min_y = min(valid_years)
+        floors.append((datetime.date(min_y, 1, 1) - datetime.timedelta(days=season_grace), f"首播年 {min_y}"))
+
+    if isinstance(begin_season, int) and begin_season > 1 and end_season in (None, begin_season):
+        season_years = getattr(media, "season_years", None)
+        if isinstance(season_years, dict):
+            raw_sy = season_years.get(begin_season) or season_years.get(str(begin_season))
+            sy_text = str(raw_sy or "").strip()[:4]
+            if len(sy_text) == 4 and sy_text.isdigit():
+                sy = int(sy_text)
+                if 1900 <= sy <= 2099:
+                    floors.append((
+                        datetime.date(sy, 1, 1) - datetime.timedelta(days=season_grace),
+                        f"第 {begin_season} 季年份 {sy}",
+                    ))
+    if not floors:
+        return None
+    return max(floors, key=lambda item: item[0])
+
+
+def _movie_release_floor(
+    media: Any,
+    valid_years: Set[int],
+    *,
+    has_matching_meta_year: bool = False,
+) -> Optional[Tuple[datetime.date, str]]:
+    """Compute the earliest plausible publication date for a Movie candidate."""
+    grace = _MOVIE_EXACT_YEAR_GRACE_DAYS if has_matching_meta_year else _MOVIE_RELEASE_GRACE_DAYS
+    rel_date = _parse_date_only(getattr(media, "release_date", None) or getattr(media, "first_air_date", None))
+    if rel_date is not None:
+        return (rel_date - datetime.timedelta(days=grace), f"上映日 {rel_date.isoformat()}")
+    if valid_years:
+        min_y = min(valid_years)
+        return (datetime.date(min_y, 1, 1) - datetime.timedelta(days=grace), f"上映年 {min_y}")
+    return None
+
+
+def _probe_media_candidate(
+    meta: Any,
+    mtype: MediaType,
+    target_source: Any,
+    recognizer: Callable[..., Any],
+    cache: Dict[Any, Any],
+    *,
+    now_mono: Optional[float] = None,
+    ttl_seconds: float = _REMAKE_PROBE_CACHE_TTL,
+    max_cache_size: int = _REMAKE_PROBE_CACHE_MAX,
+) -> Any:
+    """Resolve clean Movie/TV identity via native cached recognize_media (zero subtitle pollution, zero LLM NameRecognize)."""
+    cn_name = str(getattr(meta, "cn_name", None) or "").strip()
+    en_name = str(getattr(meta, "en_name", None) or "").strip()
+    if not cn_name and not en_name:
+        return None
+    begin_season = getattr(meta, "begin_season", None) if mtype == MediaType.TV else None
+    end_season = getattr(meta, "end_season", None) if mtype == MediaType.TV else None
+    source_tag = getattr(target_source, "value", str(target_source or ""))
+    key = (mtype.value, source_tag, cn_name, en_name, begin_season, end_season)
+    if key in cache:
+        entry = cache[key]
+        if now_mono is not None and isinstance(entry, tuple) and len(entry) == 2:
+            exp, cached_val = entry
+            if exp > now_mono:
+                cache[key] = cache.pop(key)
+                return cached_val
+            cache.pop(key, None)
+        elif now_mono is None:
+            cache[key] = cache.pop(key)
+            return entry
+
+    probe_title = " ".join(part for part in (cn_name, en_name) if part)
+    try:
+        probe = MetaInfo(title=probe_title, mtype=mtype)
+    except Exception:
+        probe = SimpleNamespace()
+    probe.cn_name = cn_name or None
+    probe.en_name = en_name or None
+    probe.year = None
+    probe.begin_season = begin_season
+    probe.end_season = end_season
+    probe.type = mtype
+    probe.subtitle = None
+    probe.media_source = None
+    probe.media_id = None
+    probe.tmdbid = None
+
+    candidate = None
+    try:
+        if target_source == MediaSource.TMDB:
+            try:
+                candidate = recognizer(meta=probe, mtype=mtype, media_source=MediaSource.TMDB, cache=True)
+            except TypeError:
+                try:
+                    candidate = recognizer(meta=probe, mtype=mtype, cache=True)
+                except TypeError:
+                    candidate = recognizer(probe)
+        else:
+            try:
+                candidate = recognizer(meta=probe, mtype=mtype, cache=True)
+            except TypeError:
+                candidate = recognizer(probe)
+    except Exception:
+        candidate = None
+
+    if now_mono is not None:
+        if len(cache) >= max_cache_size and key not in cache:
+            oldest = next(iter(cache))
+            cache.pop(oldest, None)
+        cache[key] = (now_mono + ttl_seconds, candidate)
+    else:
+        cache[key] = candidate
+    return candidate
+
+
+def _probe_tv_candidate(
+    meta: Any,
+    recognizer: Callable[..., Any],
+    cache: Dict[Any, Any],
+    *,
+    now_mono: Optional[float] = None,
+    ttl_seconds: float = _REMAKE_PROBE_CACHE_TTL,
+    max_cache_size: int = _REMAKE_PROBE_CACHE_MAX,
+) -> Any:
+    """Backward-compatible wrapper for TV candidate probing."""
+    return _probe_media_candidate(
+        meta,
+        MediaType.TV,
+        MediaSource.TMDB,
+        recognizer,
+        cache,
+        now_mono=now_mono,
+        ttl_seconds=ttl_seconds,
+        max_cache_size=max_cache_size,
+    )
+
+
+def filter_mismatched_candidates(
+    contexts: List[Any],
+    *,
+    recognizer: Optional[Callable[..., Any]] = None,
+    probe_cache: Optional[Dict[Any, Any]] = None,
+    now_mono: Optional[float] = None,
+) -> Tuple[List[Any], List[Tuple[Any, str]]]:
+    """Filter out old/remake TV & Movie torrents mismatched via broad TMDB aliases, subtitles, or missing-year disambiguation gaps."""
+    if not contexts:
+        return [], []
+    kept: List[Any] = []
+    rejected: List[Tuple[Any, str]] = []
+    rec_cache = probe_cache if probe_cache is not None else {}
+
+    for ctx in contexts:
+        media = getattr(ctx, "media_info", None)
+        meta = getattr(ctx, "meta_info", None)
+        torrent = getattr(ctx, "torrent_info", None)
+        mtype = getattr(media, "type", None) if media else None
+        if not media or not meta or not torrent or mtype not in (MediaType.TV, MediaType.MOVIE):
+            kept.append(ctx)
+            continue
+
+        # Explicit cross-type guard runs BEFORE explicit ID binding so Movie/TV same-numeric TMDB IDs cannot bypass.
+        if mtype == MediaType.TV and getattr(meta, "type", None) == MediaType.MOVIE:
+            rejected.append((ctx, "种子显式标记为电影，与目标剧集类型冲突"))
+            continue
+
+        target_identity = resolve_media_identity(media=media)
+        if _match_source_is_imdb(ctx) or _has_explicit_identity_binding(meta, target_identity, mtype=mtype):
+            kept.append(ctx)
+            continue
+
+        valid_years = _collect_media_valid_years(media)
+        if not valid_years:
+            kept.append(ctx)
+            continue
+        min_y = min(valid_years)
+        valid_year_window = _build_valid_year_window(valid_years)
+
+        meta_year = str(getattr(meta, "year", None) or "").strip()
+        meta_year_int = int(meta_year[:4]) if len(meta_year) >= 4 and meta_year[:4].isdigit() else None
+        has_matching_meta_year = meta_year_int is not None and meta_year_int in valid_year_window
+
+        # Layer 1: Physical causality — torrent pubdate cannot be far earlier than target premiere/release date.
+        pub_date = _parse_date_only(getattr(torrent, "pubdate", None))
+        if pub_date is not None:
+            if mtype == MediaType.TV:
+                floor_info = _tv_premiere_floor(
+                    media, meta, valid_years, has_matching_meta_year=has_matching_meta_year
+                )
+            else:
+                floor_info = _movie_release_floor(
+                    media, valid_years, has_matching_meta_year=has_matching_meta_year
+                )
+            if floor_info is not None and pub_date < floor_info[0]:
+                rejected.append((ctx, f"发布时间 {pub_date.isoformat()} 早于目标{floor_info[1]}"))
+                continue
+
+        if meta_year:
+            kept.append(ctx)
+            continue
+
+        primary_titles_raw = (
+            getattr(media, "title", None),
+            getattr(media, "original_title", None),
+        )
+        effective_sub = _effective_subtitle_text(torrent)
+
+        # Layer 2: Explicit conflicting edition year inside subtitle header / year slot (e.g. "聊斋1986", "夜王1995").
+        # For TV, only reject editions strictly older than target's earliest year (or newer on an Ended S01 show),
+        # so returning seasons whose TMDB season_years lags behind premiere are NEVER false-positived.
+        # For Movie, a film has a single release year, so both older and newer explicit edition years conflict.
+        sub_years = _extract_subtitle_edition_years(effective_sub, primary_titles_raw)
+        if sub_years and not any(y in valid_year_window for y in sub_years):
+            if mtype == MediaType.MOVIE:
+                rejected.append((ctx, f"副标题标注版本年份 {sub_years} 与目标电影年份 {sorted(valid_years)} 冲突"))
+                continue
+            all_older = all(y < min_y - 1 for y in sub_years)
+            begin_season = getattr(meta, "begin_season", None)
+            is_ended_s1 = (
+                begin_season in (None, 1)
+                and str(getattr(media, "status", None) or "").strip().lower() == "ended"
+            )
+            if all_older or is_ended_s1:
+                rejected.append((ctx, f"副标题标注版本年份 {sub_years} 与目标年份 {sorted(valid_years)} 冲突"))
+                continue
+
+        # Layer 3: Strict independent disambiguation for year-less candidates matched only via subtitle or broad alias.
+        rss_self_recognized = bool(getattr(ctx, "candidate_recognized", False)) and not bool(
+            getattr(ctx, "media_info_is_target", True)
+        )
+        if (
+            not rss_self_recognized
+            and callable(recognizer)
+            and all(target_identity)
+            and not (sub_years and any(y in valid_year_window for y in sub_years))
+            and not _has_exact_primary_title_evidence(primary_titles_raw, meta, torrent)
+        ):
+            candidate = _probe_media_candidate(
+                meta,
+                mtype,
+                target_identity[0],
+                recognizer,
+                rec_cache,
+                now_mono=now_mono,
+            )
+            if candidate is not None and getattr(candidate, "type", None) == mtype:
+                cand_identity = resolve_media_identity(media=candidate)
+                shared_id = (all(cand_identity) and cand_identity == target_identity) or any(
+                    getattr(media, f, None)
+                    and getattr(candidate, f, None)
+                    and str(getattr(media, f)) == str(getattr(candidate, f))
+                    for f in ("tmdb_id", "imdb_id", "tvdb_id", "douban_id", "bangumi_id")
+                )
+                if not shared_id:
+                    same_source = all(cand_identity) and cand_identity[0] == target_identity[0]
+                    comparable_ids = any(
+                        getattr(media, f, None) and getattr(candidate, f, None)
+                        for f in ("tmdb_id", "imdb_id", "tvdb_id", "douban_id", "bangumi_id")
+                    )
+                    cand_years = _collect_media_valid_years(candidate)
+                    cand_title = getattr(candidate, "title", None) or getattr(candidate, "original_title", None) or cand_identity[1]
+                    if cand_years:
+                        if (same_source or comparable_ids) and not (cand_years & valid_year_window):
+                            rejected.append((
+                                ctx,
+                                f"无年份副标题/别名命中独立识别为《{cand_title}》（{sorted(cand_years)}），与目标年份 {sorted(valid_years)} 冲突",
+                            ))
+                            continue
+                    elif same_source and all(cand_identity):
+                        rejected.append((
+                            ctx,
+                            f"无年份别名命中独立识别为同源异号无年份条目《{cand_title}》（{cand_identity[1]} != {target_identity[1]}）",
+                        ))
+                        continue
+
+        kept.append(ctx)
+
+    return kept, rejected
+
+
+filter_mismatched_tv_candidates = filter_mismatched_candidates

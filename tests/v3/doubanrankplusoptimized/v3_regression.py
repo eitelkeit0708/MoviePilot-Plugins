@@ -927,7 +927,7 @@ class HistoryPageTests(unittest.TestCase):
 
 class ContractTests(unittest.TestCase):
     def test_version_api_models_auth_and_clone_paths(self):
-        self.assertEqual(MOD.DoubanRankPlusOptimized.plugin_version, "2.4.3")
+        self.assertEqual(MOD.DoubanRankPlusOptimized.plugin_version, "2.4.6")
         f = fixture()
         apis = {api["path"]: api for api in f.plugin.get_api()}
         self.assertEqual(apis["/delete_history"]["auth"], "bear")
@@ -1308,6 +1308,435 @@ class GovernanceTests(unittest.TestCase):
             self.plugin.on_resource_selection(ev_missing)
             self.assertFalse(ev_missing.event_data.updated)
 
+    def test_resource_selection_blocks_old_remake_mismatches_with_zero_fp(self):
+        # Target: 新聊斋 (2026) S01, premiering 2026-12-16 (tmdb=284200)
+        new_lz = types.SimpleNamespace(
+            type=MediaType.TV,
+            media_source=MediaSource.TMDB,
+            media_id="284200",
+            tmdb_id=284200,
+            title="新聊斋",
+            original_title="新聊斋",
+            en_title="Liao Zhai",
+            year="2026",
+            first_air_date="2026-12-16",
+            season_years={1: "2026"},
+        )
+        old_2005 = types.SimpleNamespace(
+            type=MediaType.TV, media_source=MediaSource.TMDB, media_id="41907",
+            tmdb_id=41907, title="聊斋奇女子", year="2007",
+        )
+        zombie_lz = types.SimpleNamespace(
+            type=MediaType.TV, media_source=MediaSource.TMDB, media_id="48774",
+            tmdb_id=48774, title="Liao Zhai", year=None,
+        )
+
+        def fake_rec_media_init(meta=None, mtype=None, cache=True, **_kw):
+            en = (getattr(meta, "en_name", None) or "").lower()
+            if "strange tales" in en:
+                return old_2005
+            if en == "liao zhai":
+                return zombie_lz
+            return None
+
+        self.plugin.mediachain.recognize_media = MagicMock(side_effect=fake_rec_media_init)
+        self.plugin.mediachain.recognize_by_meta = MagicMock(side_effect=AssertionError("Must not call recognize_by_meta"))
+        self.plugin._same_group_affinity = False  # Guard must stay active even when affinity is disabled
+
+        # 1. Exact #5907 (2005版 via subtitle match, len==1, pubdate=None) -> blocked by Layer 3a
+        ctx_5907 = types.SimpleNamespace(
+            media_info=new_lz,
+            meta_info=types.SimpleNamespace(
+                type=MediaType.TV, cn_name=None, en_name="Strange Tales Of Liao Zhai",
+                year=None, begin_season=1, end_season=None, episode_list=[1],
+            ),
+            torrent_info=types.SimpleNamespace(
+                site_name="馒头",
+                title="Strange Tales of Liao Zhai S01E01 1080p LINETV WEB-DL AAC2.0 H.264-CHDWEB",
+                description="聊斋志异/聊斋1/新版聊斋 全36集 | 类型:剧情/奇幻/古装 | 内嵌中字",
+                pubdate=None, pri_order=69, seeders=10,
+            ),
+            match_source="title",
+        )
+        ev_5907 = types.SimpleNamespace(event_data=types.SimpleNamespace(
+            contexts=[ctx_5907], origin="Subscribe|新聊斋", updated=False, updated_contexts=None, source="",
+        ))
+        self.plugin.on_resource_selection(ev_5907)
+        self.assertTrue(ev_5907.event_data.updated)
+        self.assertEqual(ev_5907.event_data.updated_contexts, [])
+
+        # 2. Exact #5908 (1986版 glued subtitle year 聊斋1986, len==1) -> blocked by Layer 2
+        ctx_5908 = types.SimpleNamespace(
+            media_info=new_lz,
+            meta_info=types.SimpleNamespace(
+                type=MediaType.TV, cn_name=None, en_name="Liao Zhai",
+                year=None, begin_season=1, end_season=None, episode_list=[],
+            ),
+            torrent_info=types.SimpleNamespace(
+                site_name="我堡",
+                title="Liao zhai S01 1080p iQIYI WEB-DL AAC2.0 H.264-MWeb",
+                description="聊斋1986 / 聊斋电视系列片 | 类别：剧情 奇幻 古装 国语中字",
+                pubdate=None, pri_order=69, seeders=10,
+            ),
+            match_source="title",
+        )
+        ev_5908 = types.SimpleNamespace(event_data=types.SimpleNamespace(
+            contexts=[ctx_5908], origin="Subscribe|新聊斋", updated=False, updated_contexts=None, source="",
+        ))
+        self.plugin.on_resource_selection(ev_5908)
+        self.assertTrue(ev_5908.event_data.updated)
+        self.assertEqual(ev_5908.event_data.updated_contexts, [])
+
+        # 3. Same #5908 WITHOUT subtitle -> still blocked by Layer 3b (same-source zombie year=None)
+        ctx_5908_nosub = copy.deepcopy(ctx_5908)
+        ctx_5908_nosub.torrent_info.description = ""
+        ev_zombie = types.SimpleNamespace(event_data=types.SimpleNamespace(
+            contexts=[ctx_5908_nosub], origin="Subscribe|新聊斋", updated=False, updated_contexts=None, source="",
+        ))
+        self.plugin.on_resource_selection(ev_zombie)
+        self.assertTrue(ev_zombie.event_data.updated)
+        self.assertEqual(ev_zombie.event_data.updated_contexts, [])
+
+        # 4. Layer 1 time-travel: pubdate far before premiere (even with matching title!)
+        ctx_old_pub = types.SimpleNamespace(
+            media_info=new_lz,
+            meta_info=types.SimpleNamespace(
+                type=MediaType.TV, cn_name="新聊斋", en_name=None,
+                year=None, begin_season=1, end_season=None, episode_list=[1],
+            ),
+            torrent_info=types.SimpleNamespace(
+                site_name="某站", title="新聊斋 S01E01 1080p WEB-DL",
+                description="新聊斋", pubdate="2024-05-01 12:00:00", pri_order=69, seeders=5,
+            ),
+            match_source="title",
+        )
+        ev_pub = types.SimpleNamespace(event_data=types.SimpleNamespace(
+            contexts=[ctx_old_pub], origin="Subscribe|新聊斋", updated=False, updated_contexts=None, source="",
+        ))
+        self.plugin.on_resource_selection(ev_pub)
+        self.assertTrue(ev_pub.event_data.updated)
+        self.assertEqual(ev_pub.event_data.updated_contexts, [])
+
+        # 5. Substring trap: 2026 show named "聊斋" must NOT treat subtitle "聊斋志异" as exact primary title!
+        remake_short = copy.deepcopy(new_lz)
+        remake_short.title = "聊斋"
+        remake_short.original_title = "聊斋"
+        ctx_sub_trap = copy.deepcopy(ctx_5907)
+        ctx_sub_trap.media_info = remake_short
+        ev_trap = types.SimpleNamespace(event_data=types.SimpleNamespace(
+            contexts=[ctx_sub_trap], origin="Subscribe|聊斋", updated=False, updated_contexts=None, source="",
+        ))
+        self.plugin.on_resource_selection(ev_trap)
+        self.assertTrue(ev_trap.event_data.updated)
+        self.assertEqual(ev_trap.event_data.updated_contexts, [])
+
+        # 6. Zero False Positives: real 2026 新聊斋, early leak (within 21d), multi-season S02, exact primary title in subtitle,
+        #    year-in-title (请回答1988), synopsis year (秘蜜), CustomIdentifier binding, IMDb match, Manual origin -> ALL ALLOWED!
+        ctx_real_2026 = types.SimpleNamespace(
+            media_info=new_lz,
+            meta_info=types.SimpleNamespace(
+                type=MediaType.TV, cn_name=None, en_name="Liao Zhai",
+                year="2026", begin_season=1, end_season=None, episode_list=[1],
+            ),
+            torrent_info=types.SimpleNamespace(
+                site_name="憨憨", title="Liao Zhai 2026 S01E01 2160p TX WEB-DL H.265-HHWEB",
+                description="新聊斋 | 第01集 | 4K", pubdate="2026-12-16 20:00:00", pri_order=98, seeders=50,
+            ),
+            match_source="title",
+        )
+        ctx_early_leak = copy.deepcopy(ctx_real_2026)
+        ctx_early_leak.torrent_info.pubdate = "2026-12-10 12:00:00"
+
+        sibling_s2 = types.SimpleNamespace(
+            type=MediaType.TV, media_source=MediaSource.TMDB, media_id="247085", tmdb_id=247085,
+            title="恋爱兄妹", original_title="연애남매", year="2024",
+            first_air_date="2024-03-01", season_years={1: "2024", 2: "2026"},
+        )
+        ctx_sibling_s2 = types.SimpleNamespace(
+            media_info=sibling_s2,
+            meta_info=types.SimpleNamespace(
+                type=MediaType.TV, cn_name=None, en_name="My Siblings Romance",
+                year=None, begin_season=2, end_season=None, episode_list=[5],
+            ),
+            torrent_info=types.SimpleNamespace(
+                site_name="馒头", title="My Siblings Romance S02E05 1080p friDay WEB-DL-MWeb",
+                description="恋爱兄妹2/연애남매 시즌2 | 2026 | 第2季第5集", pubdate="2026-12-14 20:00:00", pri_order=95, seeders=40,
+            ),
+            match_source="title",
+        )
+
+        br2099 = types.SimpleNamespace(
+            type=MediaType.TV, media_source=MediaSource.TMDB, media_id="171802", tmdb_id=171802,
+            title="银翼杀手2099", original_title="Blade Runner 2099", year="2026",
+            first_air_date="2026-10-01", season_years={1: "2026"},
+        )
+        ctx_br2099 = types.SimpleNamespace(
+            media_info=br2099,
+            meta_info=types.SimpleNamespace(
+                type=MediaType.TV, cn_name=None, en_name="Blade Runner",
+                year=None, begin_season=1, end_season=None, episode_list=[],
+            ),
+            torrent_info=types.SimpleNamespace(
+                site_name="彩虹岛", title="Blade Runner S01 2099 2160p AMZN WEB-DL",
+                description="美剧: 银翼杀手2099 第一季 全8集 Blade Runner 2099 | 4K",
+                pubdate="2026-10-05 10:00:00", pri_order=98, seeders=30,
+            ),
+            match_source="title",
+        )
+
+        reply1988 = types.SimpleNamespace(
+            type=MediaType.TV, media_source=MediaSource.TMDB, media_id="64010", tmdb_id=64010,
+            title="请回答1988", original_title="응답하라 1988", year="2015",
+            first_air_date="2015-11-06", season_years={1: "2015"},
+        )
+        ctx_reply1988 = types.SimpleNamespace(
+            media_info=reply1988,
+            meta_info=types.SimpleNamespace(
+                type=MediaType.TV, cn_name="请回答1988", en_name=None,
+                year=None, begin_season=1, end_season=None, episode_list=[1],
+            ),
+            torrent_info=types.SimpleNamespace(
+                site_name="馒头", title="Reply 1988 S01E01 1080p WEB-DL",
+                description="请回答1988 | 经典韩剧", pubdate="2020-01-01 00:00:00", pri_order=90, seeders=10,
+            ),
+            match_source="title",
+        )
+
+        honey_gb = types.SimpleNamespace(
+            type=MediaType.TV, media_source=MediaSource.TMDB, media_id="287296", tmdb_id=287296,
+            title="秘蜜", original_title="Honey", year="2026",
+            first_air_date="2026-11-01", season_years={1: "2026"},
+        )
+        ctx_synopsis_yr = types.SimpleNamespace(
+            media_info=honey_gb,
+            meta_info=types.SimpleNamespace(
+                type=MediaType.TV, cn_name=None, en_name="Honey",
+                year=None, begin_season=1, end_season=None, episode_list=[1],
+            ),
+            torrent_info=types.SimpleNamespace(
+                site_name="我堡", title="Honey S01E01 2160p iP WEB-DL",
+                description="秘蜜 | 简介：1982年东柏林卧底故事", pubdate="2026-11-02 00:00:00", pri_order=95, seeders=10,
+            ),
+            match_source="title",
+        )
+
+        ctx_custom_id = types.SimpleNamespace(
+            media_info=new_lz,
+            meta_info=types.SimpleNamespace(
+                type=MediaType.TV, cn_name=None, en_name="Liao Zhai",
+                year=None, begin_season=1, end_season=None, episode_list=[1],
+                media_source=MediaSource.TMDB, media_id="284200", tmdbid=284200,
+            ),
+            torrent_info=types.SimpleNamespace(
+                site_name="憨憨", title="Liao zhai S01E01 2160p WEB-DL",
+                description="聊斋1986", pubdate="2020-01-01 00:00:00", pri_order=98, seeders=10,
+            ),
+            match_source="title",
+        )
+        ctx_imdb = copy.deepcopy(ctx_5907)
+        ctx_imdb.match_source = "imdb"
+
+        for label, c in [
+            ("real_2026", ctx_real_2026),
+            ("early_leak", ctx_early_leak),
+            ("sibling_s2", ctx_sibling_s2),
+            ("br2099", ctx_br2099),
+            ("reply1988", ctx_reply1988),
+            ("synopsis_yr", ctx_synopsis_yr),
+            ("custom_id", ctx_custom_id),
+            ("imdb", ctx_imdb),
+        ]:
+            ev = types.SimpleNamespace(event_data=types.SimpleNamespace(
+                contexts=[c], origin="Subscribe|test", updated=False, updated_contexts=None, source="",
+            ))
+            self.plugin.on_resource_selection(ev)
+            self.assertFalse(ev.event_data.updated, f"False positive blocked on {label}!")
+
+        # Manual download MUST never be blocked
+        ev_manual = types.SimpleNamespace(event_data=types.SimpleNamespace(
+            contexts=[ctx_5907, ctx_5908], origin="Manual", updated=False, updated_contexts=None, source="",
+        ))
+        self.plugin.on_resource_selection(ev_manual)
+        self.assertFalse(ev_manual.event_data.updated)
+
+        # Interactive chat download (e.g. Telegram/WeChat origin) MUST never be blocked
+        ev_tg = types.SimpleNamespace(event_data=types.SimpleNamespace(
+            contexts=[ctx_5907], origin="Telegram", updated=False, updated_contexts=None, source="",
+        ))
+        self.plugin.on_resource_selection(ev_tg)
+        self.assertFalse(ev_tg.event_data.updated)
+
+        # Audit P0-C1: Layer 3 MUST call recognize_media(meta=..., mtype=MediaType.TV, cache=True), NEVER recognize_by_meta!
+        self.plugin.mediachain.recognize_by_meta.reset_mock()
+        rec_media_calls = []
+
+        def fake_rec_media(meta=None, mtype=None, cache=True, **_kw):
+            rec_media_calls.append((getattr(meta, "cn_name", None), getattr(meta, "en_name", None), getattr(meta, "subtitle", None), mtype, cache))
+            en = (getattr(meta, "en_name", None) or "").lower()
+            if "strange tales" in en:
+                return old_2005
+            if en == "liao zhai":
+                return zombie_lz
+            return None
+
+        self.plugin.mediachain.recognize_media = MagicMock(side_effect=fake_rec_media)
+        self.plugin._remake_probe_cache.clear()
+        ev_c1 = types.SimpleNamespace(event_data=types.SimpleNamespace(
+            contexts=[ctx_5907], origin="Subscribe|新聊斋", updated=False, updated_contexts=None, source="",
+        ))
+        self.plugin.on_resource_selection(ev_c1)
+        self.assertTrue(ev_c1.event_data.updated)
+        self.assertEqual(ev_c1.event_data.updated_contexts, [])
+        self.assertEqual(self.plugin.mediachain.recognize_by_meta.call_count, 0)
+        self.assertEqual(len(rec_media_calls), 1)
+        self.assertIsNone(rec_media_calls[0][2])  # clean probe has NO dirty subtitle
+        self.assertEqual(rec_media_calls[0][3], MediaType.TV)
+        self.assertTrue(rec_media_calls[0][4])
+
+        # Second call reuses plugin-level bounded TTL LRU cache (zero duplicate TMDB calls!)
+        ev_c1_again = types.SimpleNamespace(event_data=types.SimpleNamespace(
+            contexts=[ctx_5907], origin="Subscribe|新聊斋", updated=False, updated_contexts=None, source="",
+        ))
+        self.plugin.on_resource_selection(ev_c1_again)
+        self.assertEqual(len(rec_media_calls), 1)
+
+        # RSS candidate already self-recognized (candidate_recognized=True, media_info_is_target=False) skips Layer 3!
+        ctx_rss_self = copy.deepcopy(ctx_5907)
+        ctx_rss_self.candidate_recognized = True
+        ctx_rss_self.media_info_is_target = False
+        ev_rss = types.SimpleNamespace(event_data=types.SimpleNamespace(
+            contexts=[ctx_rss_self], origin="Subscribe|新聊斋", updated=False, updated_contexts=None, source="",
+        ))
+        self.plugin.on_resource_selection(ev_rss)
+        self.assertFalse(ev_rss.event_data.updated)
+
+        # Audit P0-C2: Primary title with colon ("大逃脱：都市怪谈") & compact suffix ("新聊斋全40集") MUST be recognized as exact title evidence!
+        dt_media = types.SimpleNamespace(
+            type=MediaType.TV, media_source=MediaSource.TMDB, media_id="341627", tmdb_id=341627,
+            title="大逃脱：都市怪谈", original_title="대탈출 : 도시괴담", year="2026",
+            first_air_date="2026-11-01", season_years={1: "2026"},
+        )
+        ctx_colon = types.SimpleNamespace(
+            media_info=dt_media,
+            meta_info=types.SimpleNamespace(type=MediaType.TV, cn_name=None, en_name="Strange Tales", year=None, begin_season=1, end_season=None, episode_list=[1]),
+            torrent_info=types.SimpleNamespace(
+                site_name="馒头", title="Strange Tales S01E01 1080p WEB-DL",
+                description="大逃脱：都市怪谈/대탈출 : 도시괴담 | 第1季第1集", pubdate="2026-11-02 10:00:00", pri_order=95, seeders=10,
+            ),
+            match_source="title",
+        )
+        ev_colon = types.SimpleNamespace(event_data=types.SimpleNamespace(
+            contexts=[ctx_colon], origin="Subscribe|大逃脱", updated=False, updated_contexts=None, source="",
+        ))
+        self.plugin.on_resource_selection(ev_colon)
+        self.assertFalse(ev_colon.event_data.updated)
+
+        # Audit P0-C3: Leading brackets & RainbowIsland inline [subtitle] MUST be blocked by Layer 2;
+        #              kbps/resolution numbers & returning-season TMDB lag MUST NOT be false-positived!
+        for desc_lbl, title_txt, desc_txt in [
+            ("leading_cn_bracket", "Liao zhai S01 1080p WEB-DL", "【经典老剧】聊斋1986 | 剧情"),
+            ("leading_sq_bracket", "Liao zhai S01 1080p WEB-DL", "[1986] 聊斋电视系列片 | 剧情"),
+            ("rainbow_inline", "Liao zhai S01 1080p WEB-DL-MWeb[聊斋1986 | 剧情]", ""),
+        ]:
+            c_l2 = copy.deepcopy(ctx_5908)
+            c_l2.torrent_info.title = title_txt
+            c_l2.torrent_info.description = desc_txt
+            ev_l2 = types.SimpleNamespace(event_data=types.SimpleNamespace(
+                contexts=[c_l2], origin="Subscribe|新聊斋", updated=False, updated_contexts=None, source="",
+            ))
+            self.plugin.on_resource_selection(ev_l2)
+            self.assertTrue(ev_l2.event_data.updated, f"Layer 2 missed {desc_lbl}")
+            self.assertEqual(ev_l2.event_data.updated_contexts, [])
+
+        # Bitrate/resolution numbers (2000kbps, 1980x1080) MUST NOT false-positive!
+        ctx_kbps = copy.deepcopy(ctx_real_2026)
+        ctx_kbps.meta_info.year = None
+        ctx_kbps.torrent_info.title = "新聊斋 S01E01 1080p WEB-DL"
+        ctx_kbps.torrent_info.description = "新聊斋 2000kbps 1980x1080 | 国语中字"
+        ev_kbps = types.SimpleNamespace(event_data=types.SimpleNamespace(
+            contexts=[ctx_kbps], origin="Subscribe|新聊斋", updated=False, updated_contexts=None, source="",
+        ))
+        self.plugin.on_resource_selection(ev_kbps)
+        self.assertFalse(ev_kbps.event_data.updated)
+
+        # Returning season TMDB lag (year=2024, season_years missing 2 yet, subtitle | 2026 |) MUST NOT false-positive!
+        lag_s2 = copy.deepcopy(sibling_s2)
+        lag_s2.season_years = {1: "2024"}
+        lag_s2.status = "Returning Series"
+        ctx_lag = copy.deepcopy(ctx_sibling_s2)
+        ctx_lag.media_info = lag_s2
+        ev_lag = types.SimpleNamespace(event_data=types.SimpleNamespace(
+            contexts=[ctx_lag], origin="Subscribe|恋爱兄妹", updated=False, updated_contexts=None, source="",
+        ))
+        self.plugin.on_resource_selection(ev_lag)
+        self.assertFalse(ev_lag.event_data.updated)
+
+        # Audit P1-C4: Epoch-0 pubdate ("1970-01-01") & early 25d leak with exact meta.year="2026" MUST NOT false-positive!
+        ctx_epoch0 = copy.deepcopy(ctx_real_2026)
+        ctx_epoch0.torrent_info.pubdate = "1970-01-01 00:00:00"
+        ev_ep0 = types.SimpleNamespace(event_data=types.SimpleNamespace(
+            contexts=[ctx_epoch0], origin="Subscribe|新聊斋", updated=False, updated_contexts=None, source="",
+        ))
+        self.plugin.on_resource_selection(ev_ep0)
+        self.assertFalse(ev_ep0.event_data.updated)
+
+        ctx_early25 = copy.deepcopy(ctx_real_2026)
+        ctx_early25.torrent_info.pubdate = "2026-11-20 12:00:00"  # 26 days early, but explicit meta.year="2026"!
+        ev_e25 = types.SimpleNamespace(event_data=types.SimpleNamespace(
+            contexts=[ctx_early25], origin="Subscribe|新聊斋", updated=False, updated_contexts=None, source="",
+        ))
+        self.plugin.on_resource_selection(ev_e25)
+        self.assertFalse(ev_e25.event_data.updated)
+
+        # Audit P1-C5: Candidate with overlapping season_years ({1:"2024", 2:"2026"}) MUST NOT be rejected as diff-year!
+        gp_tmdb = types.SimpleNamespace(
+            type=MediaType.TV, media_source=MediaSource.TMDB, media_id="243761", tmdb_id=243761,
+            title="好搭档", year="2024", season_years={1: "2024", 2: "2026"},
+        )
+        gp_douban_s2 = types.SimpleNamespace(
+            type=MediaType.TV, media_source=MediaSource.TMDB, media_id="999243", tmdb_id=999243,
+            title="好搭档2", original_title="好搭档2", year="2026", first_air_date="2026-08-01", season_years={1: "2026"},
+        )
+        ctx_gp = types.SimpleNamespace(
+            media_info=gp_douban_s2,
+            meta_info=types.SimpleNamespace(type=MediaType.TV, cn_name=None, en_name="Good Partner", year=None, begin_season=1, end_season=None, episode_list=[1]),
+            torrent_info=types.SimpleNamespace(site_name="馒头", title="Good Partner S01E01 1080p", description="韩剧 | 剧情", pubdate="2026-08-02 00:00:00", pri_order=90, seeders=10),
+            match_source="title",
+        )
+        self.plugin.mediachain.recognize_media = MagicMock(return_value=gp_tmdb)
+        self.plugin._remake_probe_cache.clear()
+        ev_gp = types.SimpleNamespace(event_data=types.SimpleNamespace(
+            contexts=[ctx_gp], origin="Subscribe|好搭档2", updated=False, updated_contexts=None, source="",
+        ))
+        self.plugin.on_resource_selection(ev_gp)
+        self.assertFalse(ev_gp.event_data.updated)
+
+        # Audit P1-S1: Config toggle guard_tv_remake_mismatch=False cleanly disables Stage 1!
+        self.plugin._guard_tv_remake_mismatch = False
+        ev_off = types.SimpleNamespace(event_data=types.SimpleNamespace(
+            contexts=[ctx_5908], origin="Subscribe|新聊斋", updated=False, updated_contexts=None, source="",
+        ))
+        self.plugin.on_resource_selection(ev_off)
+        self.assertFalse(ev_off.event_data.updated)
+        self.plugin._guard_tv_remake_mismatch = True
+
+        # Combined Stage 1 (drop mismatch) + Stage 2 (same-group affinity on remaining)
+        self.plugin._same_group_affinity = True
+        ctx_real_hh = copy.deepcopy(ctx_real_2026)
+        ctx_real_zm = copy.deepcopy(ctx_real_2026)
+        ctx_real_zm.torrent_info.title = "Liao Zhai 2026 S01E01 2160p TX WEB-DL H.265-ZmWeb"
+        hist_hh = types.SimpleNamespace(items=[
+            types.SimpleNamespace(seasons="S01", torrent_name="Liao Zhai 2026 S01E00 2160p WEB-DL-HHWEB"),
+        ])
+        with patch.object(MOD.governance, "list_download_history", return_value=hist_hh):
+            ev_combo = types.SimpleNamespace(event_data=types.SimpleNamespace(
+                contexts=[ctx_5908, ctx_real_zm, ctx_real_hh], origin="Subscribe|新聊斋",
+                updated=False, updated_contexts=None, source="",
+            ))
+            self.plugin.on_resource_selection(ev_combo)
+            self.assertTrue(ev_combo.event_data.updated)
+            self.assertEqual(ev_combo.event_data.updated_contexts, [ctx_real_hh])
+
     def test_config_roundtrip_preserves_new_keys_and_unowned_invariants(self):
         saved_configs = []
         p = fixture(mtype=MediaType.MOVIE, title="Example", all_seasons=False).plugin
@@ -1320,6 +1749,7 @@ class GovernanceTests(unittest.TestCase):
             "seed_library_baseline": False,
             "smart_pool_routing": False,
             "same_group_affinity": False,
+            "guard_tv_remake_mismatch": False,
             "manage_unowned_wash": False,
             "strm_roots": "/custom/strm",
             "main_tv_save_path": "/custom/main",
@@ -1331,6 +1761,7 @@ class GovernanceTests(unittest.TestCase):
         self.assertFalse(persisted["seed_library_baseline"])
         self.assertFalse(persisted["smart_pool_routing"])
         self.assertFalse(persisted["same_group_affinity"])
+        self.assertFalse(persisted["guard_tv_remake_mismatch"])
         self.assertFalse(persisted["manage_unowned_wash"])
         self.assertEqual(persisted["strm_roots"], "/custom/strm")
         self.assertEqual(persisted["main_tv_save_path"], "/custom/main")
@@ -1826,6 +2257,242 @@ class MovieYearAndTmdbResolutionTests(unittest.TestCase):
         self.assertEqual(f.store["history"][0]["status"], MOD.Status.SUBSCRIPTION_ADDED.value)
         self.assertFalse(f.store["history"][0].get("awaiting_tmdb"))
         self.assertEqual((f.rows[1]["media_source"], f.rows[1]["media_id"]), (MediaSource.TMDB, "99999"))
+
+    def test_split_variety_dir_tokens_classify_as_tv(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cn_dir = root / "国产综艺" / "哈哈哈哈哈·特别篇 (2026) {tmdb-344809}"
+            kr_dir = root / "外语综艺" / "恋爱兄妹 (2024) {tmdb-247085}"
+            cn_dir.mkdir(parents=True)
+            kr_dir.mkdir(parents=True)
+            (cn_dir / "pilot.strm").write_text("/remote/a.mkv", encoding="utf-8")
+            (kr_dir / "pilot.strm").write_text("/remote/b.mkv", encoding="utf-8")
+
+            gov = MOD.governance
+            self.assertEqual(gov._classify_work_dir_media_type(cn_dir, roots=(root,)), MediaType.TV)
+            self.assertEqual(gov._classify_work_dir_media_type(kr_dir, roots=(root,)), MediaType.TV)
+            self.assertEqual(gov.locate_library_work_dirs((root,), MediaSource.TMDB, "344809", mtype=MediaType.TV), [cn_dir])
+            self.assertEqual(gov.locate_library_work_dirs((root,), MediaSource.TMDB, "247085", mtype=MediaType.TV), [kr_dir])
+            self.assertEqual(gov.locate_library_work_dirs((root,), MediaSource.TMDB, "344809", mtype=MediaType.MOVIE), [])
+            self.assertEqual(gov.locate_library_work_dirs((root,), MediaSource.TMDB, "247085", mtype=MediaType.MOVIE), [])
+
+    def test_require_tmdb_blocks_legacy_douban_waiting_retry_and_upgrades_smoothly(self):
+        """Regression for P0-5: legacy SEASON_UNKNOWN Douban history must never bypass require_tmdb or deadlock on TMDB sequel upgrade."""
+        from types import SimpleNamespace
+
+        def mk_tv(mid, title, orig, year, seasons_spec, source=MediaSource.TMDB):
+            m = SimpleNamespace(
+                type=MediaType.TV,
+                title=title,
+                original_title=orig,
+                title_year=f"{title} ({year})",
+                year=year,
+                media_source=source,
+                media_id=mid,
+                tmdb_id=int(mid) if source == MediaSource.TMDB else None,
+                douban_id=mid if source == MediaSource.Douban else None,
+                vote_average=8.2,
+                overview="",
+                genre_ids=[],
+                seasons={s: list(range(1, eps + 1)) for s, eps, _ in seasons_spec},
+                season_info=[
+                    {"season_number": s, "episode_count": eps, "air_date": f"{sy}-06-01"}
+                    for s, eps, sy in seasons_spec
+                ],
+                season_years={s: sy for s, _, sy in seasons_spec},
+                get_poster_image=lambda: "",
+            )
+            return m
+
+        xr_db = mk_tv("38645712", "喜人奇妙夜3", "喜人奇妙夜3", "2026", [(1, 12, "2026")], MediaSource.Douban)
+        xr_tmdb = mk_tv("257161", "喜人奇妙夜", "喜人奇妙夜", "2024", [(1, 12, "2024"), (2, 12, "2025"), (3, 10, "2026")], MediaSource.TMDB)
+
+        # Case 1: Legacy SEASON_UNKNOWN with Douban identity, TMDB NOT available yet -> MUST NOT create Douban orphan!
+        f1 = fixture(MediaType.TV, title="喜人奇妙夜3", all_seasons=True)
+        f1.plugin._require_tmdb = True
+        f1.plugin._DoubanRankPlusOptimized__get_rss_info.return_value = [
+            {"title": "喜人奇妙夜3", "year": "2026", "doubanid": None, "mtype": "tv"}
+        ]
+        legacy_unique = f1.plugin._DoubanRankPlusOptimized__unique({"title": "喜人奇妙夜3", "year": "2026", "mtype": "tv"})
+        f1.store["history"] = [{
+            "title": "喜人奇妙夜3",
+            "type": "电视剧",
+            "year": "2026",
+            "unique": legacy_unique,
+            "status": MOD.Status.SEASON_UNKNOWN.value,
+            "identity": {"type": "电视剧", "media_source": "douban", "media_id": "38645712"},
+            "media_source": "douban",
+            "media_id": "38645712",
+            "season_results": {"1": {"season": 1, "status": MOD.Status.SEASON_UNKNOWN.value, "retry": {"next_retry_at": 0, "attempts": 1}}},
+            "retry": {"next_retry_at": 0, "attempts": 1},
+            "rss_info": {"title": "喜人奇妙夜3", "year": "2026", "mtype": "tv"},
+        }]
+        f1.mediachain.convert_media_identity.return_value = None
+        f1.mediachain.search_medias.return_value = [xr_db]
+        f1.mediachain.recognize_media.side_effect = lambda **kw: xr_db if str(kw.get("media_id") or "") == "38645712" else None
+        with patch.object(MOD.settings, "RECOGNIZE_SOURCE", "themoviedb", create=True):
+            f1.plugin._DoubanRankPlusOptimized__start_task()
+        self.assertEqual(len(f1.rows), 0)
+        self.assertEqual(f1.store["history"][0]["status"], MOD.Status.IDENTITY_MISMATCH.value)
+        self.assertTrue(f1.store["history"][0].get("awaiting_tmdb"))
+        # Stale Douban season_results must be cleared when transitioning to awaiting_tmdb.
+        self.assertNotIn("season_results", f1.store["history"][0])
+
+        # Case 2: Directly chain from Case 1's awaiting_tmdb state (off-list recheck via rss_info, RSS returns empty!)
+        # when TMDB sequel (257161 S3) appears -> smooth upgrade to TMDB S3 without PROCESS_FAILED or stale S1!
+        f2 = fixture(MediaType.TV, title="喜人奇妙夜3", all_seasons=True)
+        f2.plugin._require_tmdb = True
+        f2.plugin._DoubanRankPlusOptimized__get_rss_info.return_value = []
+        f2.store["history"] = copy.deepcopy(f1.store["history"])
+        f2.store["history"][0]["retry"] = {"next_retry_at": 0, "attempts": 1}
+        # Also test P1-4: convert_media_identity returns a mismatched TMDB ID -> falls through to __resolve_tv_sequel_tmdb!
+        wrong_tmdb = mk_tv("999999", "无关剧集", "Unrelated", "2020", [(1, 10, "2020")], MediaSource.TMDB)
+        f2.mediachain.convert_media_identity.return_value = {"id": "999999"}
+        f2.mediachain.search_medias.side_effect = (
+            lambda meta=None, media_source=None: [xr_tmdb] if meta and meta.name == "喜人奇妙夜" else [xr_db]
+        )
+        f2.mediachain.recognize_media.side_effect = lambda **kw: (
+            xr_tmdb if str(kw.get("media_id") or "") == "257161"
+            else (wrong_tmdb if str(kw.get("media_id") or "") == "999999"
+                  else (xr_db if str(kw.get("media_id") or "") == "38645712" else None))
+        )
+        with patch.object(MOD.settings, "RECOGNIZE_SOURCE", "themoviedb", create=True):
+            f2.plugin._DoubanRankPlusOptimized__start_task()
+        self.assertEqual(f2.store["history"][0]["status"], MOD.Status.SUBSCRIPTION_ADDED.value)
+        self.assertEqual(set(f2.rows.keys()), {3})
+        self.assertEqual((f2.rows[3]["media_source"], f2.rows[3]["media_id"]), (MediaSource.TMDB, "257161"))
+
+        # Case 3: Direct last-line invariant in __checke_and_add_subscribe refuses Douban when require_tmdb=True.
+        f3 = fixture(MediaType.TV, title="孤儿测试")
+        f3.plugin._require_tmdb = True
+        st, msg = f3.plugin._DoubanRankPlusOptimized__checke_and_add_subscribe(
+            SimpleNamespace(type=MediaType.TV, begin_season=1, name="喜人奇妙夜3"), xr_db, 1, None
+        )
+        self.assertEqual(st, MOD.Status.IDENTITY_MISMATCH)
+        self.assertEqual(len(f3.rows), 0)
+
+        # Case 4: When convert_media_identity returns mismatched TMDB and sequel resolution also fails under require_tmdb=True,
+        # keep awaiting_tmdb=True for 14-day retry schedule instead of dropping to 3-attempt dead end.
+        f4 = fixture(MediaType.TV, title="喜人奇妙夜3", all_seasons=True)
+        f4.plugin._require_tmdb = True
+        f4.plugin._DoubanRankPlusOptimized__get_rss_info.return_value = [
+            {"title": "喜人奇妙夜3", "year": "2026", "doubanid": "38645712", "mtype": "tv"}
+        ]
+        f4.mediachain.convert_media_identity.return_value = {"id": "999999"}
+        f4.mediachain.search_medias.return_value = [xr_db]
+        f4.mediachain.recognize_media.side_effect = lambda **kw: (
+            wrong_tmdb if str(kw.get("media_id") or "") == "999999"
+            else (xr_db if str(kw.get("media_id") or "") == "38645712" else None)
+        )
+        with patch.object(MOD.settings, "RECOGNIZE_SOURCE", "themoviedb", create=True):
+            f4.plugin._DoubanRankPlusOptimized__start_task()
+        self.assertEqual(len(f4.rows), 0)
+        self.assertTrue(f4.store["history"][0].get("awaiting_tmdb"))
+
+    def test_resource_selection_movie_anti_mismatch_guard_and_explicit_tmdb_probe(self):
+        """Regression for P1-5 & P2-2: Movie Layer 1/2/3 protection, explicit media_source=TMDB probe, and TV-vs-Movie cross-type block."""
+        from types import SimpleNamespace
+
+        def mk_movie(mid, title, orig, year, release_date):
+            return SimpleNamespace(
+                type=MediaType.MOVIE,
+                title=title,
+                original_title=orig,
+                year=year,
+                release_date=release_date,
+                first_air_date=None,
+                media_source=MediaSource.TMDB,
+                media_id=mid,
+                tmdb_id=int(mid),
+                imdb_id=None,
+                tvdb_id=None,
+                douban_id=None,
+                bangumi_id=None,
+            )
+
+        def mk_ctx(media, cn, en, year, title, desc, pubdate=None, mtype=MediaType.UNKNOWN, match_source=None):
+            return SimpleNamespace(
+                media_info=media,
+                meta_info=SimpleNamespace(
+                    cn_name=cn, en_name=en, year=year, begin_season=None, end_season=None,
+                    type=mtype, media_source=None, media_id=None, tmdbid=None,
+                ),
+                torrent_info=SimpleNamespace(title=title, description=desc, site_name="UBits", pubdate=pubdate),
+                match_source=match_source,
+                candidate_recognized=False,
+                media_info_is_target=True,
+            )
+
+        target_2026 = mk_movie("1602727", "夜王", "夜王", "2026", "2026-08-15")
+        target_2005 = mk_movie("55555", "经典老片", "Classic Film", "2005", "2005-05-01")
+        target_1994 = mk_movie("123456", "寒战1994", "Cold War 1994", "2026", "2026-10-01")
+        target_1970 = mk_movie("25059", "红圈", "Le Cercle Rouge", "1970", "1970-10-20")
+        target_mex = mk_movie("1174027", "Mexico 86", "Mexico 86", "2025", "2025-04-16")
+
+        # 1. Layer 1 Movie causality: old 2021 upload blocked for 2026 movie, while legit festival early leaks (e.g. Mexico 86 245d prior) allowed!
+        old_upload = mk_ctx(target_2026, None, "Night King", None, "Night.King.1080p.WEB-DL", "夜王", pubdate="2021-06-01 10:00:00")
+        early_leak_ok = mk_ctx(target_2026, None, "Night King", "2026", "Night.King.2026.1080p.WEB-DL", "夜王", pubdate="2026-04-01 10:00:00")
+        mexico_festival_ok = mk_ctx(target_mex, None, "Mexico 86", "2024", "Mexico.86.2024.1080p.WEB-DL", "86年的墨西哥", pubdate="2024-08-14 10:00:00")
+
+        # 2. Layer 2 Movie edition year conflict (both older 1995 and newer 2026版), while title-year (寒战1994 in 1950-2039!)
+        # and restoration/re-release/award/memorial years (4K修复版 2024, 2026重映, 霸王别姬 | 2023 | 4K修复, 1995年奥斯卡, 1935-2024) are NOT false-positived!
+        old_sub_yr = mk_ctx(target_2026, None, "Night King", None, "Night.King.1080p.BluRay", "夜王1995 / 老版夜王", pubdate="2026-08-20 10:00:00")
+        new_remake_for_old = mk_ctx(target_2005, None, "Classic Film", None, "Classic.Film.1080p.WEB-DL", "经典老片 2026版", pubdate="2026-06-01 10:00:00")
+        title_1994_ok = mk_ctx(target_1994, None, "Cold War 1994", None, "Cold.War.1994.2160p.UHD.BluRay", "寒战1994 | 警匪大片", pubdate="2026-10-05 10:00:00")
+        restored_4k_ok = mk_ctx(target_1970, None, "Le Cercle Rouge", None, "Le.Cercle.Rouge.2160p.UHD", "红圈 4K修复版 2024 | 纪念阿兰·德龙(1935-2024)", pubdate="2024-09-01 10:00:00")
+        rerelease_pipe_ok = mk_ctx(target_2005, None, "Classic Film", None, "Classic.Film.2160p.UHD", "经典老片 | 2023 | 4K修复重映 | 2006年奥斯卡最佳影片", pubdate="2024-01-10 10:00:00")
+
+        # 3. Layer 3 Movie alias/subtitle mismatch + verify recognizer receives explicit media_source=MediaSource.TMDB!
+        alias_wrong_movie = mk_ctx(target_2026, None, "King of the Night", None, "King.of.the.Night.1080p.BluRay", "暗夜之王 / 夜王传说", pubdate="2026-08-20 10:00:00")
+        probe_calls = []
+        old_king = mk_movie("998877", "暗夜之王", "King of the Night", "2014", "2014-02-10")
+
+        def fake_recognizer(**kw):
+            probe_calls.append(kw)
+            m = kw.get("meta")
+            if m and getattr(m, "en_name", None) == "King of the Night" and kw.get("mtype") == MediaType.MOVIE:
+                return old_king
+            return None
+
+        kept, rejected = MOD.governance.filter_mismatched_candidates(
+            [
+                old_upload, early_leak_ok, mexico_festival_ok,
+                old_sub_yr, new_remake_for_old,
+                title_1994_ok, restored_4k_ok, rerelease_pipe_ok,
+                alias_wrong_movie,
+            ],
+            recognizer=fake_recognizer,
+        )
+        self.assertEqual(
+            [c.torrent_info.title for c in kept],
+            [
+                early_leak_ok.torrent_info.title,
+                mexico_festival_ok.torrent_info.title,
+                title_1994_ok.torrent_info.title,
+                restored_4k_ok.torrent_info.title,
+                rerelease_pipe_ok.torrent_info.title,
+            ],
+        )
+        self.assertEqual(len(rejected), 4)
+        self.assertEqual(len(probe_calls), 1)
+        self.assertEqual(probe_calls[0].get("media_source"), MediaSource.TMDB)
+        self.assertEqual(probe_calls[0].get("mtype"), MediaType.MOVIE)
+
+        # 4. Cross-type guard: explicit meta.type == MediaType.MOVIE blocked on MediaType.TV target EVEN WHEN numeric TMDB IDs collide!
+        tv_target = SimpleNamespace(
+            type=MediaType.TV, title="绝命毒师", original_title="Breaking Bad", year="2008",
+            first_air_date="2008-01-20", season_years={1: "2008"}, media_source=MediaSource.TMDB, media_id="1396",
+            tmdb_id=1396, imdb_id=None, tvdb_id=None, douban_id=None, bangumi_id=None,
+        )
+        explicit_movie_for_tv = mk_ctx(tv_target, "镜子", None, "1975", "Mirror.1975.1080p", "镜子 电影版", pubdate="2025-08-01 10:00:00", mtype=MediaType.MOVIE)
+        explicit_movie_for_tv.meta_info.media_source = MediaSource.TMDB
+        explicit_movie_for_tv.meta_info.media_id = "1396"
+        explicit_movie_for_tv.meta_info.tmdbid = 1396
+        kept_ct, rej_ct = MOD.governance.filter_mismatched_candidates([explicit_movie_for_tv], recognizer=fake_recognizer)
+        self.assertEqual(kept_ct, [])
+        self.assertEqual(len(rej_ct), 1)
 
 
 if __name__ == "__main__":

@@ -43,6 +43,7 @@ from .governance import (
     backfill_subscription_baseline,
     build_strm_work_index,
     deletion_actor,
+    filter_mismatched_candidates,
     infer_library_baseline,
     is_unowned_wash_subscription,
     parse_strm_roots,
@@ -129,7 +130,7 @@ class DoubanRankPlusOptimized(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/eitelkeit0708/MoviePilot-Plugins/main/icons/DouBanRankPlus.png"
     # 插件版本
-    plugin_version = "2.4.3"
+    plugin_version = "2.4.6"
     legacy_plugin_names = ("豆瓣榜单Plus优化版",)
     media_cache_ttl = 86400
     media_cache_maxsize = 1024
@@ -192,6 +193,7 @@ class DoubanRankPlusOptimized(_PluginBase):
     _seed_library_baseline: bool = True
     _smart_pool_routing: bool = True
     _same_group_affinity: bool = True
+    _guard_tv_remake_mismatch: bool = True
     _manage_unowned_wash: bool = True
     _strm_roots: str = ""
     _main_tv_save_path: str = ""
@@ -213,6 +215,8 @@ class DoubanRankPlusOptimized(_PluginBase):
         self._subscription_days = SUBSCRIPTION_DAYS.copy()
         self._media_cache = OrderedDict()
         self._media_cache_lock = Lock()
+        self._remake_probe_cache = OrderedDict()
+        self._remake_probe_lock = Lock()
         self._task_work_index = None
         self._successful_targets = set()
         self._subscribed_targets = set()
@@ -232,6 +236,8 @@ class DoubanRankPlusOptimized(_PluginBase):
             self._clearflag_unrecognized = False
             with self._media_cache_lock:
                 self._media_cache.clear()
+            with self._remake_probe_lock:
+                self._remake_probe_cache.clear()
             self.__configure_plugin(config)
 
     @staticmethod
@@ -317,6 +323,7 @@ class DoubanRankPlusOptimized(_PluginBase):
         self._seed_library_baseline = config.get("seed_library_baseline", True)
         self._smart_pool_routing = config.get("smart_pool_routing", True)
         self._same_group_affinity = config.get("same_group_affinity", True)
+        self._guard_tv_remake_mismatch = bool(config.get("guard_tv_remake_mismatch", True))
         self._manage_unowned_wash = config.get("manage_unowned_wash", True)
         self._strm_roots = str(config.get("strm_roots") or "").strip()
         self._main_tv_save_path = str(config.get("main_tv_save_path") or "").strip()
@@ -651,17 +658,59 @@ class DoubanRankPlusOptimized(_PluginBase):
 
     @eventmanager.register(ChainEventType.ResourceSelection)
     def on_resource_selection(self, event):
+        data = getattr(event, "event_data", None)
+        if (
+            not self._enabled
+            or self._event.is_set()
+            or not data
+            or self._plugin_id != "DoubanRankPlusOptimized"
+        ):
+            return
+        contexts = (
+            getattr(data, "updated_contexts", None)
+            if getattr(data, "updated", False)
+            else getattr(data, "contexts", None)
+        )
+        if not isinstance(contexts, list) or not contexts:
+            return
+
+        # Stage 1: Anti-mismatch guard against old/remake TV & Movie shows on automatic subscription/RSS flows only.
+        origin = str(getattr(data, "origin", None) or "").strip()
+        is_auto_origin = (
+            not origin
+            or origin.startswith("Subscribe")
+            or origin.casefold() in ("automatic", "rss", "auto")
+        )
+        if self._guard_tv_remake_mismatch and is_auto_origin:
+            try:
+                recognizer = getattr(getattr(self, "mediachain", None), "recognize_media", None)
+                with self._remake_probe_lock:
+                    kept, rejected = filter_mismatched_candidates(
+                        contexts,
+                        recognizer=recognizer,
+                        probe_cache=self._remake_probe_cache,
+                        now_mono=time.monotonic(),
+                    )
+                if rejected:
+                    data.updated = True
+                    data.updated_contexts = kept
+                    data.source = self._plugin_id
+                    for ctx, reason in rejected:
+                        media = getattr(ctx, "media_info", None)
+                        torrent = getattr(ctx, "torrent_info", None)
+                        label = "老片/异作" if getattr(media, "type", None) == MediaType.MOVIE else "老剧/异作"
+                        logger.warning(
+                            f"豆瓣防错配护栏拦截{label}种子：{getattr(media, 'title', '')} ({getattr(media, 'year', '')}) "
+                            f"<- [{getattr(torrent, 'site_name', '')}] {getattr(torrent, 'title', '')}｜原因：{reason}"
+                        )
+                    contexts = kept
+            except Exception as error:
+                logger.warning(f"豆瓣防错配护栏执行异常，已保守放行（{type(error).__name__}: {error}）")
+
+        # Stage 2: Same-tier release-group affinity for airing TV seasons.
+        if not self._same_group_affinity or len(contexts) <= 1:
+            return
         try:
-            data = getattr(event, "event_data", None)
-            if not self._enabled or not self._same_group_affinity or self._event.is_set() or not data:
-                return
-            contexts = (
-                getattr(data, "updated_contexts", None)
-                if getattr(data, "updated", False)
-                else getattr(data, "contexts", None)
-            )
-            if not isinstance(contexts, list) or len(contexts) <= 1:
-                return
             first_ctx = contexts[0]
             media = getattr(first_ctx, "media_info", None)
             meta = getattr(first_ctx, "meta_info", None)
@@ -1049,6 +1098,19 @@ class DoubanRankPlusOptimized(_PluginBase):
                                             "props": {
                                                 "model": "same_group_affinity",
                                                 "label": "同档制作组亲和",
+                                            },
+                                        }
+                                    ],
+                                },
+                                {
+                                    "component": "VCol",
+                                    "props": {"cols": 6, "md": 4},
+                                    "content": [
+                                        {
+                                            "component": "VSwitch",
+                                            "props": {
+                                                "model": "guard_tv_remake_mismatch",
+                                                "label": "同名老片/老剧防错配护栏",
                                             },
                                         }
                                     ],
@@ -1497,6 +1559,7 @@ class DoubanRankPlusOptimized(_PluginBase):
                 "seed_library_baseline": True,
                 "smart_pool_routing": True,
                 "same_group_affinity": True,
+                "guard_tv_remake_mismatch": True,
                 "manage_unowned_wash": True,
                 "strm_roots": "",
                 "main_tv_save_path": "",
@@ -1846,6 +1909,8 @@ class DoubanRankPlusOptimized(_PluginBase):
         self._event.set()
         with self._media_cache_lock:
             self._media_cache.clear()
+        with self._remake_probe_lock:
+            self._remake_probe_cache.clear()
         try:
             if self._scheduler:
                 self._scheduler.remove_all_jobs()
@@ -1981,6 +2046,7 @@ class DoubanRankPlusOptimized(_PluginBase):
             "seed_library_baseline": self._seed_library_baseline,
             "smart_pool_routing": self._smart_pool_routing,
             "same_group_affinity": self._same_group_affinity,
+            "guard_tv_remake_mismatch": self._guard_tv_remake_mismatch,
             "manage_unowned_wash": self._manage_unowned_wash,
             "strm_roots": self._strm_roots,
             "main_tv_save_path": self._main_tv_save_path,
@@ -2400,7 +2466,13 @@ class DoubanRankPlusOptimized(_PluginBase):
         old_identity = previous.get("identity")
         known_source, known_id, _ = self.__history_identity(previous)
         try:
-            if waiting and old_identity and known_source and known_id:
+            if (
+                waiting
+                and old_identity
+                and known_source
+                and known_id
+                and (not self._require_tmdb or known_source == MediaSource.TMDB)
+            ):
                 target_season = meta.begin_season
                 single_target = target_season is not None and len(old_results) == 1
                 if single_target:
@@ -2418,7 +2490,7 @@ class DoubanRankPlusOptimized(_PluginBase):
                     problem = None
             else:
                 mediainfo, target_season, single_target, problem = self.__identify_rss_media(
-                    rss_info, meta, inferred_type, cache=not waiting,
+                    rss_info, meta, inferred_type, cache=not waiting and not previous.get("manual_retry"),
                 )
         except Exception:
             if not pending_items:
@@ -2447,6 +2519,15 @@ class DoubanRankPlusOptimized(_PluginBase):
             )
             if awaiting_tmdb:
                 payload["awaiting_tmdb"] = True
+                has_succeeded_season = (
+                    previous.get("status") in self._successful_statuses
+                    or any(
+                        isinstance(item, dict) and item.get("status") in self._successful_statuses
+                        for item in (old_results.values() if isinstance(old_results, dict) else ())
+                    )
+                )
+                if not has_succeeded_season:
+                    payload.pop("season_results", None)
             else:
                 payload.pop("awaiting_tmdb", None)
             return
@@ -2458,9 +2539,27 @@ class DoubanRankPlusOptimized(_PluginBase):
             "media_id": str(media_id) if media_id else None,
         }
         if old_identity and self.__target_key({"identity": old_identity}, None) != self.__target_key({"identity": identity}, None):
-            payload.update(status=Status.PROCESS_FAILED.value, error="识别结果与历史作品不一致，请检查标题和历史记录",
-                           retry=self.__failure_retry(previous, Status.PROCESS_FAILED))
-            return
+            has_succeeded_season = (
+                previous.get("status") in self._successful_statuses
+                or any(
+                    isinstance(item, dict) and item.get("status") in self._successful_statuses
+                    for item in (old_results.values() if isinstance(old_results, dict) else ())
+                )
+            )
+            allow_douban_upgrade = (
+                self._require_tmdb
+                and known_source == MediaSource.Douban
+                and source == MediaSource.TMDB
+                and old_identity.get("type") == identity.get("type")
+                and not has_succeeded_season
+            )
+            if allow_douban_upgrade:
+                # 历史豆瓣未成功记录平滑升级至 TMDB（如续季映射 S01 -> S03），清理旧豆瓣季集槽位以免冻结错季。
+                payload.pop("season_results", None)
+            else:
+                payload.update(status=Status.PROCESS_FAILED.value, error="识别结果与历史作品不一致，请检查标题和历史记录",
+                               retry=self.__failure_retry(previous, Status.PROCESS_FAILED))
+                return
         rating = mediainfo.vote_average
         display_rating = rating if isinstance(rating, (int, float)) and math.isfinite(rating) else None
         payload.update(identity=identity, media_source=identity["media_source"], media_id=identity["media_id"],
@@ -2537,7 +2636,10 @@ class DoubanRankPlusOptimized(_PluginBase):
                 status, message = Status.SUBSCRIPTION_FAILED, f"添加订阅异常：{type(error).__name__}"
             result = {"season": season, "status": status.value, "error": message}
             if status.value in self._retryable_statuses:
-                result["retry"] = self.__failure_retry(old_result, status)
+                season_awaiting_tmdb = (status == Status.IDENTITY_MISMATCH and message == self._tmdb_wait_message)
+                result["retry"] = self.__failure_retry(old_result, status, awaiting_tmdb=season_awaiting_tmdb)
+                if season_awaiting_tmdb:
+                    payload["awaiting_tmdb"] = True
             results[key] = result
             if (not is_tv and status == Status.YEAR_NOT_MATCH and self._movie_skip_future
                     and re.fullmatch(r"\d{4}", str(mediainfo.year or ""))
@@ -2794,6 +2896,12 @@ class DoubanRankPlusOptimized(_PluginBase):
                             matched_season = self.__match_projected_tv_sequel(title, rss_info, projected)
                             if matched_season is not None:
                                 return projected, matched_season, True, None
+                        if candidate.type == MediaType.TV:
+                            sequel_match = self.__resolve_tv_sequel_tmdb(title, rss_info, candidate, cache=cache)
+                            if sequel_match is not None:
+                                return sequel_match[0], sequel_match[1], True, None
+                        if self._require_tmdb:
+                            return candidate, season, False, (Status.IDENTITY_MISMATCH, self._tmdb_wait_message)
                         return candidate, season, False, (
                             Status.IDENTITY_MISMATCH, "豆瓣条目与 MP 换算出的 TMDB 作品不一致，暂缓订阅"
                         )
@@ -2975,6 +3083,8 @@ class DoubanRankPlusOptimized(_PluginBase):
         media_source, media_id = resolve_media_identity(media=mediainfo)
         if not media_source or not media_id:
             return Status.SUBSCRIPTION_FAILED, "缺少有效媒体来源身份，未创建订阅"
+        if self._require_tmdb and media_source != MediaSource.TMDB:
+            return Status.IDENTITY_MISMATCH, self._tmdb_wait_message
 
         # MP V3：best_version=1 开启洗版，best_version_full=0 使用分集洗版。
         # 两个字段显式传整数，避免继承全集洗版默认值及数据库布尔类型问题。

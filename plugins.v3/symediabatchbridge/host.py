@@ -162,6 +162,7 @@ class MPHost:
         self._cache_lock = Lock()
         self._rule_cache = {"expires": 0.0, "chain": None, "groups": []}
         self._ref_duration_cache = {}
+        self._variety_origin_cache = {}
         self._emby_backoff = {}
 
     def bind_cooldown(self, cooldown, stop):
@@ -736,7 +737,65 @@ class MPHost:
         return subscribe_chain, list(ranking_groups)
 
     @staticmethod
-    def _build_scoring_media(media_context: dict, mtype, MediaType):
+    def _classify_variety_origin(origin_country, original_language) -> str | None:
+        countries = []
+        if isinstance(origin_country, str):
+            countries = [c.strip().upper() for c in origin_country.split(",") if c.strip()]
+        elif isinstance(origin_country, (list, tuple, set)):
+            countries = [str(c).strip().upper() for c in origin_country if str(c).strip()]
+        if countries:
+            return "国产综艺" if any(c in ("CN", "HK", "TW") for c in countries) else "外语综艺"
+        lang = str(original_language or "").strip().lower()
+        if lang:
+            return "国产综艺" if lang == "zh" or lang.startswith(("zh-", "zh_")) else "外语综艺"
+        return None
+
+    def _resolve_legacy_variety_origin(self, media_context: dict, mtype) -> str | None:
+        direct = self._classify_variety_origin(
+            media_context.get("origin_country"),
+            media_context.get("original_language"),
+        )
+        if direct is not None:
+            return direct
+        source = str(media_context.get("media_source") or "").strip().casefold()
+        media_id = str(media_context.get("media_id") or media_context.get("tmdbid") or "").strip()
+        if source and source not in ("tmdb", "tmdbid", "themoviedb"):
+            return None
+        if not media_id:
+            return None
+        try:
+            tmdbid = int(media_id)
+        except (TypeError, ValueError):
+            return None
+        if tmdbid <= 0:
+            return None
+        cache_key = (tmdbid, getattr(mtype, "value", str(mtype)))
+        now = time.monotonic()
+        with self._cache_lock:
+            hit = self._variety_origin_cache.get(cache_key)
+            if hit and hit[0] > now:
+                return hit[1]
+        resolved = None
+        try:
+            from app.chain.tmdb import TmdbChain
+
+            info = TmdbChain().tmdb_info(tmdbid=tmdbid, mtype=mtype) or {}
+            if isinstance(info, dict):
+                resolved = self._classify_variety_origin(
+                    info.get("origin_country"),
+                    info.get("original_language"),
+                )
+        except Exception:
+            resolved = None
+        with self._cache_lock:
+            if len(self._variety_origin_cache) >= 512 and cache_key not in self._variety_origin_cache:
+                oldest = next(iter(self._variety_origin_cache))
+                self._variety_origin_cache.pop(oldest, None)
+            self._variety_origin_cache[cache_key] = (now + (3600.0 if resolved is not None else 300.0), resolved)
+        return resolved
+
+    @staticmethod
+    def _build_scoring_media(media_context: dict, mtype, MediaType, *, variety_resolver=None):
         from types import SimpleNamespace
 
         aliases = {
@@ -761,14 +820,35 @@ class MPHost:
             policy = resolver._active_policy() if hasattr(resolver, "_active_policy") else None
             if policy is not None:
                 cats = [c for c in getattr(policy, "categories", ()) if c.media_type == mtype.value]
-                if cat_id:
-                    matched = next((c for c in cats if c.id == cat_id), None)
-                if matched is None and (mapped_cat or raw_cat):
-                    targets = {c for c in (mapped_cat, raw_cat) if c}
-                    matched = next(
-                        (c for c in cats if c.name in targets or (tuple(c.path) and c.path[-1] in targets)),
-                        None,
+                has_legacy_variety = any(c.name == "综艺" for c in cats)
+                has_split_variety = any(c.name in ("国产综艺", "外语综艺") for c in cats)
+                if raw_cat == "综艺" and not has_legacy_variety and has_split_variety:
+                    # Legacy "综艺" is ambiguous after split even when carrying a renamed legacy cat_id.
+                    resolved_variety = MPHost._classify_variety_origin(
+                        media_context.get("origin_country"),
+                        media_context.get("original_language"),
                     )
+                    if resolved_variety is None and callable(variety_resolver):
+                        resolved_variety = variety_resolver(media_context, mtype)
+                    if resolved_variety:
+                        matched = next(
+                            (c for c in cats if c.name == resolved_variety or (tuple(c.path) and c.path[-1] == resolved_variety)),
+                            None,
+                        )
+                else:
+                    name_matched = None
+                    if mapped_cat or raw_cat:
+                        targets = {c for c in (mapped_cat, raw_cat) if c}
+                        name_matched = next(
+                            (c for c in cats if c.name in targets or (tuple(c.path) and c.path[-1] in targets)),
+                            None,
+                        )
+                    if cat_id:
+                        id_matched = next((c for c in cats if c.id == cat_id), None)
+                        if id_matched is not None and (name_matched is None or id_matched.id == name_matched.id):
+                            matched = id_matched
+                    if matched is None:
+                        matched = name_matched
             if matched is not None:
                 sel = ClassificationSelection(
                     category_id=matched.id,
@@ -782,7 +862,7 @@ class MPHost:
         cat_tokens = {raw_cat, mapped_cat, effective_cat, getattr(matched, "name", "") or ""}
         cat_tokens.update(getattr(matched, "path", ()) or ())
         is_anime = bool(cat_tokens & {"动画电影", "国漫", "日番", "日漫", "欧美漫"})
-        is_chinese = bool(cat_tokens & {"华语电影", "国产剧", "港台剧", "国漫"})
+        is_chinese = bool(cat_tokens & {"华语电影", "国产剧", "港台剧", "国漫", "国产综艺"})
         info = SimpleNamespace(
             type=mtype,
             category=effective_cat,
@@ -810,7 +890,9 @@ class MPHost:
             subscribe_chain, ranking_groups = self._scoring_context()
             if not ranking_groups:
                 return None
-            mediainfo = self._build_scoring_media(media_context or {}, mtype, MediaType)
+            mediainfo = self._build_scoring_media(
+                media_context or {}, mtype, MediaType, variety_resolver=self._resolve_legacy_variety_origin
+            )
             applicable = RuleHelper().get_rule_group_by_media(media=mediainfo, group_names=ranking_groups)
             if isinstance(applicable, list) and not applicable:
                 return None

@@ -64,7 +64,8 @@ _MOVIE_DIR_TOKENS = {
 }
 _TV_DIR_TOKENS = {
     "tvshows", "tvshow", "tv", "updatingshows", "series", "电视剧", "剧集",
-    "国产剧", "欧美剧", "日韩剧", "日剧", "韩剧", "港台剧", "日漫", "国漫", "日番", "欧美漫", "动画剧集", "综艺",
+    "国产剧", "欧美剧", "日韩剧", "日剧", "韩剧", "港台剧", "日漫", "国漫", "日番", "欧美漫", "动画剧集",
+    "综艺", "国产综艺", "外语综艺",
 }
 _IDENTITY_TAG_RE = re.compile(
     r"[\{\[]\s*(?P<source>tmdbid|tmdb|doubanid|douban)\s*[:=\-]\s*(?P<id>[1-9]\d*)\s*[\}\]]",
@@ -762,6 +763,32 @@ def _collect_work_dir_baselines(work_dir: Path, mtype: str, scorer, default_ctx:
     return units
 
 
+def _merge_baseline_context(default_ctx: dict, other_media: dict, item_meta: dict, mtype: str) -> dict:
+    """Merge sibling handoff context while keeping current classification pairs atomic and authoritative."""
+    ctx = {**(other_media or {}), **(item_meta or {})}
+    def_ctx = default_ctx or {}
+    for key in ("media_source", "media_id", "origin_country", "original_language"):
+        val = def_ctx.get(key)
+        if val is not None and (not isinstance(val, str) or val.strip()):
+            ctx[key] = val
+    def_cat = str(def_ctx.get("category") or "").strip()
+    def_cid = str(def_ctx.get("media_category_id") or "").strip()
+    oth_cat = str(ctx.get("category") or "").strip()
+    if def_cat or def_cid:
+        # Keep specific split category from sibling only if incoming default_ctx merely fell back to unsplit "综艺".
+        if not (def_cat == "综艺" and not def_cid and oth_cat in ("国产综艺", "外语综艺")):
+            if def_cat:
+                ctx["category"] = def_cat
+            else:
+                ctx.pop("category", None)
+            if def_cid:
+                ctx["media_category_id"] = def_cid
+            else:
+                ctx.pop("media_category_id", None)
+    ctx["type"] = mtype
+    return ctx
+
+
 def _collect_recent_handoff_baselines(store, job, *, tupei: bool, mtype: str, media_source: str, media_id: str, scorer, default_ctx: dict) -> dict[tuple[int | None, int], list[tuple[int, float, str]]]:
     units = {}
     recent_fn = getattr(store, "recent_handed_off", None)
@@ -792,7 +819,7 @@ def _collect_recent_handoff_baselines(store, job, *, tupei: bool, mtype: str, me
             info = _infer_units_and_type([Path(rel).name], rel, {**other_media, **item_meta})
             if not info or info[0] != mtype:
                 continue
-            ctx = {**default_ctx, **other_media, **item_meta, "type": mtype}
+            ctx = _merge_baseline_context(default_ctx, other_media, item_meta, mtype)
             if not ctx.get("category"):
                 inferred_cat = _category_from_parts(PurePosixPath(rel.replace("\\", "/")).parts)
                 if inferred_cat:
@@ -909,6 +936,9 @@ def evaluate_candidates(job, candidates, config, host, store, *, defer_locals=()
             continue
         mtype, unit_keys = inferred
         media_source, media_id = _media_source_id(item_media, job_media, relative)
+        if media_source and media_id:
+            merged_media.setdefault("media_source", _canonical_source(media_source))
+            merged_media.setdefault("media_id", str(media_id))
         if not merged_media.get("category"):
             rel_cat = _category_from_parts(PurePosixPath(relative.replace("\\", "/")).parts)
             if rel_cat:
