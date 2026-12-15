@@ -13,7 +13,16 @@ from app.plugins import _PluginBase
 from app.schemas import NotificationType
 from app.schemas.types import EventType, ChainEventType
 from .openai import OpenAi, ProviderError
-from .recognition import DEFAULT_PROMPT, resolve_prompt, usable_title, has_name, build_event_result, is_release_group, unchanged_current_title
+from .recognition import (
+    DEFAULT_PROMPT,
+    build_event_result,
+    has_name,
+    is_release_group,
+    resolve_prompt,
+    split_inline_subtitle,
+    unchanged_current_title,
+    usable_title,
+)
 
 
 def _bool(value):
@@ -32,7 +41,7 @@ class ChatGPTPlusUltra(_PluginBase):
     plugin_name = 'ChatGPT Plus Ultra'
     plugin_desc = '严格名称提取、原生季集传递、正负缓存与 DeepSeek Flash 支持。'
     plugin_icon = 'Chatgpt_A.png'
-    plugin_version = '1.4.3'
+    plugin_version = '1.4.4'
     plugin_author = 'eitelkeit0708'
     author_url = 'https://github.com/eitelkeit0708'
     plugin_config_prefix = 'chatgptplusultra_'
@@ -189,7 +198,14 @@ class ChatGPTPlusUltra(_PluginBase):
             return
         meta = result = None
         try:
-            meta = MetaInfo(title=title)
+            meta_title, inline_subtitle = split_inline_subtitle(title)
+            if inline_subtitle:
+                try:
+                    meta = MetaInfo(title=meta_title, subtitle=inline_subtitle)
+                except TypeError:
+                    meta = MetaInfo(title=meta_title)
+            else:
+                meta = MetaInfo(title=title)
             if meta is None:
                 self._trace(runtime, title, 'skipped', 'metainfo_empty', started)
                 return

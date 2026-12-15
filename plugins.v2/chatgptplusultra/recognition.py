@@ -3,7 +3,7 @@ import json
 import re
 import unicodedata
 
-SCHEMA_VERSION = 'name-year-v4'
+SCHEMA_VERSION = 'name-year-v5'
 DEFAULT_PROMPT = '''# 角色
 你是严格的 PT 资源名称提取器，不是影视知识问答助手。
 
@@ -39,7 +39,7 @@ name 为片名；year 为明确的四位年份或空字符串。
 输出：{"name":"","year":""}'''
 
 
-# Keep the exact 1.4.0/1.4.1 built-in for non-destructive prompt migration.
+# Keep previous built-in prompts for non-destructive prompt migration.
 LEGACY_EXTRACTION_PROMPT = DEFAULT_PROMPT
 DEFAULT_PROMPT = DEFAULT_PROMPT.replace(
     '4. 必须保留作品身份：续作编号、副标题、剧场版/电影版/The Movie 等区别不能丢失。电影不得缩成同名电视剧或系列总名。去掉的是 S02E03 等季集标记，不是作品编号。',
@@ -47,6 +47,13 @@ DEFAULT_PROMPT = DEFAULT_PROMPT.replace(
 ) + '''
 输入：{"input_title":"The Stain 2026 [污点 / Buppha the Movie / The Stain]"}
 输出：{"name":"污点","year":"2026"}'''
+LEGACY_EXTRACTION_PROMPT_V142 = DEFAULT_PROMPT
+DEFAULT_PROMPT = DEFAULT_PROMPT.replace(
+    '去掉的是 S02E03 等季集标记，不是作品编号。',
+    '去掉的是 S02E03、第一季、第2季、Season 1 等独立季集标记，不是作品续作编号（如 流浪地球2、好搭档2）。'
+) + '''
+输入：{"input_title":"The Story Untold S01 1080p NF WEB-DL-CHDWEB[不为人知的故事 第一季 第21集]"}
+输出：{"name":"不为人知的故事","year":""}'''
 
 # Exact known user prompt: migrate this contradiction, but preserve arbitrary custom prompts.
 LEGACY_USER_PROMPT = '''# ROLE
@@ -75,10 +82,66 @@ def resolve_prompt(value):
     """Upgrade only empty or explicitly known legacy prompts."""
     text = value.strip() if isinstance(value, str) else ''
     compact = lambda s: re.sub(r'\s+', '', s)
-    if not text or compact(text) in {compact(LEGACY_USER_PROMPT), compact(LEGACY_DEFAULT_PROMPT),
-                                        compact(LEGACY_EXTRACTION_PROMPT)}:
+    if not text or compact(text) in {
+        compact(LEGACY_USER_PROMPT),
+        compact(LEGACY_DEFAULT_PROMPT),
+        compact(LEGACY_EXTRACTION_PROMPT),
+        compact(LEGACY_EXTRACTION_PROMPT_V142),
+    }:
         return DEFAULT_PROMPT
     return text
+
+
+_RELEASE_TITLE_CUE_RE = re.compile(
+    r'(?:(?:480|576|720|1080|2160)[pi]|4K|WEB-?DL|WEBRip|Blu-?Ray|BDRip|DVDRip|HDTV|UHDTV|'
+    r'REMUX|FLAC|H\.?26[45]|x26[45]|HEVC|AVC|'
+    r'(?:(?<![A-Za-z0-9])(?:19\d{2}|20\d{2}|S\d{1,2})(?![A-Za-z0-9]).*-(?=[A-Za-z0-9@]*[A-Za-z])[A-Za-z0-9@]{2,}$))',
+    re.I,
+)
+
+
+def split_inline_subtitle(title):
+    """Split a trailing balanced PT inline `[subtitle]` block from a standard release title.
+
+    Preserves bracket-prefixed anime titles (`[Group][Title][1080p]`), non-trailing brackets,
+    unbalanced brackets (including broken brackets in the base prefix), and bare plain titles
+    without release cues.
+    """
+    if not isinstance(title, str):
+        return title, None
+    trimmed = title.rstrip()
+    if not trimmed.endswith(']'):
+        return title, None
+    depth = 0
+    open_idx = -1
+    for idx in range(len(trimmed) - 1, -1, -1):
+        ch = trimmed[idx]
+        if ch == ']':
+            depth += 1
+        elif ch == '[':
+            depth -= 1
+            if depth == 0:
+                open_idx = idx
+                break
+    if open_idx <= 0:
+        return title, None
+    base = trimmed[:open_idx].rstrip()
+    sub = trimmed[open_idx + 1:-1].strip()
+    if not base or not sub or base.startswith(('[', '【')):
+        return title, None
+    bracket_stack = []
+    closing = {'[': ']', '【': '】'}
+    for ch in base:
+        if ch in closing:
+            bracket_stack.append(closing[ch])
+        elif ch in (']', '】'):
+            if not bracket_stack or bracket_stack.pop() != ch:
+                return title, None
+    if bracket_stack:
+        return title, None
+    if not _RELEASE_TITLE_CUE_RE.search(base):
+        return title, None
+    return base, sub
 
 
 def usable_title(title):
@@ -144,6 +207,13 @@ _NON_NAMES = frozenset(_fold(x) for x in (
 
 _MOVIE_MARKER = re.compile(
     r'剧场版|劇場版|电影版|電影版|(?<![A-Za-z])the[ ._-]+movie(?![A-Za-z])', re.I)
+_BARE_SEASON_LABEL_RE = re.compile(
+    r'^(?:第\s*[0-9一二三四五六七八九十百]+\s*季|Season\s*\d+)$', re.I)
+_TRAILING_SEASON_SUFFIX_RE = re.compile(
+    r'(?:[\s：:·\-,，.]+(?:第\s*[0-9一二三四五六七八九十百]+\s*季|Season[\s._]*\d+)'
+    r'|(?<=[\u4e00-\u9fffA-Za-z])第\s*[0-9一二三四五六七八九十百]+\s*季)\s*$',
+    re.I,
+)
 
 
 def _source_fragments(title):
@@ -232,6 +302,15 @@ def inspect_identity(content, title):
     name, year = obj['name'].strip(), obj['year'].strip()
     if not has_name({'name': name}):
         return None, 'no_name'
+    if _BARE_SEASON_LABEL_RE.fullmatch(name):
+        return None, 'name_is_metadata'
+    stripped_name = _TRAILING_SEASON_SUFFIX_RE.sub('', name).strip()
+    folded_stripped = _fold(stripped_name)
+    if stripped_name and (
+        len(folded_stripped) >= 2
+        or (len(folded_stripped) == 1 and '\u4e00' <= folded_stripped <= '\u9fff' and folded_stripped != '第')
+    ):
+        name = stripped_name
     if len(name) > 200 or any(unicodedata.category(c).startswith('C') or c in '\u2028\u2029' for c in name):
         return None, 'invalid_name'
     if '/' in name:

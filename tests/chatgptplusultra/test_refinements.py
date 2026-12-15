@@ -188,7 +188,7 @@ def test_migrate_previous_builtin_only_and_keep_api_settings(env):
 
 def test_new_prompt_and_validator_cache_revision_are_active(env):
     assert '其他独立别名中的电影版标记' in env.recognition.DEFAULT_PROMPT
-    assert env.recognition.SCHEMA_VERSION == 'name-year-v4'
+    assert env.recognition.SCHEMA_VERSION == 'name-year-v5'
     assert env.recognition.DEFAULT_PROMPT != env.recognition.LEGACY_EXTRACTION_PROMPT
 
 
@@ -254,3 +254,111 @@ def test_rejection_ttl_upgrade_zero_and_explicit_override(env):
     clock[0] = 1801.0
     p_custom.recognize(NS(event_data={'title': '1917.1080p'}))
     assert len(env.requests) == 2
+
+
+def test_split_inline_subtitle_protects_movies_and_preserves_tv_and_anime_brackets(env):
+    split = env.recognition.split_inline_subtitle
+    cranes = (
+        'The Cranes Are Flying 1957 V2 1080p Criterion Collection BluRay AVC '
+        'LPCM 1.0-DIY@Audies[雁南飞 / 战争与贞操 【BDJ菜单】*AudiesCC#146]'
+    )
+    base, sub = split(cranes)
+    assert base == 'The Cranes Are Flying 1957 V2 1080p Criterion Collection BluRay AVC LPCM 1.0-DIY@Audies'
+    assert sub == '雁南飞 / 战争与贞操 【BDJ菜单】*AudiesCC#146'
+
+    nested = (
+        'Heart Signal 2026 S09 Complete 2160p WEB-DL H265-UBWEB'
+        '[心动的信号 第九季 | 主演: 代旭 [国语/中字] [4K60FPS版]]'
+    )
+    n_base, n_sub = split(nested)
+    assert n_base == 'Heart Signal 2026 S09 Complete 2160p WEB-DL H265-UBWEB'
+    assert n_sub == '心动的信号 第九季 | 主演: 代旭 [国语/中字] [4K60FPS版]'
+
+    # Leading bracket-tag anime, non-trailing bracket, unbalanced/broken base brackets, or plain hyphenated titles stay untouched.
+    for untouched in (
+        '[Group][命运石之门剧场版：负荷领域的既视感][2013][1080p][中字]',
+        'GATE24 The Border S01E07 [大机场] 2026',
+        '[最后的同意书] 1080p',
+        'Example 2024 1080p WEB-DL-Group[unbalanced',
+        'Plain Title [alias]',
+        'The Cranes Are Flying 1957 1080p BluRay-DIY@Audies[雁南飞 *AudiesCC#146* [中字]',
+        'Movie 2024 1080p WEB-DL-LuckWeb[一切如你所见 [内封中字]',
+        'Movie 2024 1080p WEB-DL-Group【片名 [中字]',
+        'Movie 2024 1080p WEB-DL-Group[片名] 1080p] [中字]',
+        'Spider-Man [2002]',
+        'R-Point [罗密欧点]',
+        'X-Men [X战警]',
+        '2026-12-07 [某节目]',
+    ):
+        assert split(untouched) == (untouched, None), untouched
+
+    # Inner single-sided 【 inside a balanced outer [...] subtitle is still split cleanly.
+    inner_cjk = 'Movie 2024 1080p WEB-DL-Group[片名 【中字]'
+    assert split(inner_cjk) == ('Movie 2024 1080p WEB-DL-Group', '片名 【中字')
+
+    # End-to-end recognize(): MetaInfo receives separated (base, subtitle) while LLM still receives full raw title!
+    p = configured(env)
+    seen_meta_calls = []
+    orig_meta = env.plugin.MetaInfo
+
+    def spy_meta(title, **kwargs):
+        seen_meta_calls.append((title, kwargs))
+        if title == base and kwargs.get('subtitle') == sub:
+            return NS(name='The Cranes Are Flying', year='1957', begin_season=None, begin_episode=None)
+        # Simulate real MP3 bug when raw unsplit title is passed!
+        return NS(name='The Cranes Are Flying', year='1957', begin_season=None, begin_episode=146)
+
+    env.plugin.MetaInfo = spy_meta
+    try:
+        env.replies.append('{"name":"雁南飞","year":"1957"}')
+        event = NS(event_data={'title': cranes})
+        p.recognize(event)
+    finally:
+        env.plugin.MetaInfo = orig_meta
+
+    assert seen_meta_calls == [(base, {'subtitle': sub})]
+    assert event.event_data['name'] == '雁南飞'
+    assert event.event_data['year'] == '1957'
+    assert event.event_data['season'] is None and event.event_data['episode'] is None
+    # Verify LLM still received full raw title containing the Chinese subtitle!
+    assert '雁南飞' in env.requests[-1][1]['messages'][-1]['content']
+
+
+@pytest.mark.parametrize('title,raw_name,expected', [
+    ('The Story Untold S01 1080p NF WEB-DL-CHDWEB[不为人知的故事 第一季 第21集]', '不为人知的故事 第一季', '不为人知的故事'),
+    ('The Story Untold S01 1080p NF WEB-DL-CHDWEB[不为人知的故事第一季 第21集]', '不为人知的故事第一季', '不为人知的故事'),
+    ('Sai S01 1080p NF WEB-DL [灾 第一季]', '灾 第一季', '灾'),
+    ('Sai S01 1080p NF WEB-DL [灾第一季]', '灾第一季', '灾'),
+    ('Doctor X S01 1080p WEB-DL [Doctor X第一季]', 'Doctor X第一季', 'Doctor X'),
+    ('Example Show S02 2026 1080p WEB-DL [Example Show Season 2]', 'Example Show Season 2', 'Example Show'),
+    ('Example Show S02 2026 1080p WEB-DL [Example Show, Season 2]', 'Example Show, Season 2', 'Example Show'),
+    ('Example.Show.Season.2.1080p.WEB-DL', 'Example.Show.Season.2', 'Example.Show'),
+    ('1 第一季 2026 1080p WEB-DL', '1 第一季', '1 第一季'),
+    ('Good Partner 2026 [好搭档2]', '好搭档2', '好搭档2'),
+    ('The Wandering Earth 2 2023 [流浪地球2]', '流浪地球2', '流浪地球2'),
+    ('Four Seasons 2026 [四季]', '四季', '四季'),
+])
+def test_trailing_season_suffix_stripped_without_breaking_sequels(env, title, raw_name, expected):
+    identity, reason = env.recognition.inspect_identity(
+        json.dumps({'name': raw_name, 'year': ''}, ensure_ascii=False), title
+    )
+    assert reason == 'accepted'
+    assert identity == {'name': expected, 'year': ''}
+
+
+def test_bare_season_label_as_name_is_rejected(env):
+    identity, reason = env.recognition.inspect_identity(
+        '{"name":"第一季","year":""}', 'Show S01 [第一季 第01集]'
+    )
+    assert identity is None
+    assert reason in ('name_is_metadata', 'no_name', 'invalid_name')
+
+
+def test_migrate_v142_builtin_prompt_to_v144_and_preserve_custom(env):
+    old_v142 = env.recognition.LEGACY_EXTRACTION_PROMPT_V142
+    p = configured(env, customize_prompt=old_v142, private_extra='keep')
+    assert p._customize_prompt == env.recognition.DEFAULT_PROMPT
+    assert env.saved[-1]['previous_customize_prompt'] == old_v142
+    assert env.saved[-1]['private_extra'] == 'keep'
+    custom = old_v142 + '\nCustom suffix.'
+    assert env.recognition.resolve_prompt(custom) == custom
