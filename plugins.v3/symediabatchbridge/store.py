@@ -73,6 +73,14 @@ class Store:
                 self._migrate_media_identity()
 
     MEDIA_IDENTITY_MARKER = "schema_media_identity_v3"
+    PRUNABLE_ACTIVITY_KINDS = (
+        "instant_protocol",
+        "instant_start",
+        "instant_miss",
+        "hash_progress",
+        "normal_part",
+    )
+    VACUUM_MIN_FREELIST_BYTES = 8 * 1024 * 1024
 
     @staticmethod
     def _media_nodes(job):
@@ -320,8 +328,145 @@ class Store:
             db.execute("UPDATE batches SET body=?, updated=?, state=?, next_check=? WHERE id=?",
                        (json.dumps(job, ensure_ascii=False), job["updated"], job["state"],
                         job.get("next_check", 0), job["id"]))
+            if job["state"] in ("handed_off", "cancelled"):
+                self._delete_terminal_content_proof(db, job)
             items = self._record(db, job, changes(old, job))
         self._emit(job, items)
+
+    @staticmethod
+    def _delete_terminal_content_proof(db, job):
+        """Reclaim cached torrent piece proof once no active batch references the hash."""
+        dl_hash = str(job.get("download_hash") or "").strip().lower()
+        if len(dl_hash) != 40 or any(c not in "0123456789abcdef" for c in dl_hash):
+            return
+        proof_key = "content-proof:" + dl_hash
+        # Fast PK lookup avoids scanning `batches` on subsequent terminal housekeeping/cleanup saves.
+        if db.execute("SELECT 1 FROM meta WHERE key=?", (proof_key,)).fetchone() is None:
+            return
+        active = db.execute(
+            "SELECT 1 FROM batches WHERE state NOT IN ('handed_off','cancelled') "
+            "AND trim(lower(COALESCE(json_extract(body,'$.download_hash'),'')))=? LIMIT 1",
+            (dl_hash,),
+        ).fetchone()
+        if not active:
+            db.execute("DELETE FROM meta WHERE key=?", (proof_key,))
+
+    @database_operation
+    def prune_storage(
+        self,
+        *,
+        activity_retention_days: int = 30,
+        keep_per_batch: int = 20,
+        vacuum: bool = True,
+        force_vacuum: bool = False,
+        stop=None,
+        now: float | None = None,
+    ):
+        """Idempotently prune orphan content proofs and aged terminal chatter without touching batch/dedup/baseline state."""
+        ts = time.time() if now is None else float(now)
+        cutoff = ts - max(0, int(activity_retention_days)) * 86400
+        keep = max(1, int(keep_per_batch))
+        deleted_proofs = 0
+        deleted_activity = 0
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            active_hashes = {
+                str(row[0]).strip().lower()
+                for row in db.execute(
+                    "SELECT DISTINCT trim(lower(COALESCE(json_extract(body,'$.download_hash'),''))) "
+                    "FROM batches WHERE state NOT IN ('handed_off','cancelled')"
+                )
+                if row[0]
+            }
+            proof_keys = [
+                row[0]
+                for row in db.execute("SELECT key FROM meta WHERE key LIKE 'content-proof:%'")
+            ]
+            orphan_keys = [
+                key for key in proof_keys
+                if key.split(":", 1)[1].strip().lower() not in active_hashes
+            ]
+            if orphan_keys:
+                db.executemany("DELETE FROM meta WHERE key=?", [(k,) for k in orphan_keys])
+                deleted_proofs = len(orphan_keys)
+
+            eligible_batches = [
+                row[0]
+                for row in db.execute(
+                    "SELECT id FROM batches WHERE state IN ('handed_off','cancelled') "
+                    "AND updated <= ? AND COALESCE(json_extract(body,'$.origin'),'') != ''",
+                    (cutoff,),
+                )
+            ]
+            placeholders = ",".join("?" for _ in self.PRUNABLE_ACTIVITY_KINDS)
+            for batch_id in eligible_batches:
+                boundary = db.execute(
+                    "SELECT seq FROM activity WHERE batch=? ORDER BY seq DESC LIMIT 1 OFFSET ?",
+                    (batch_id, keep - 1),
+                ).fetchone()
+                if not boundary:
+                    continue
+                cur = db.execute(
+                    f"DELETE FROM activity WHERE batch=? AND seq < ? "
+                    f"AND COALESCE(json_extract(body,'$.kind'),'') IN ({placeholders})",
+                    (batch_id, boundary[0], *self.PRUNABLE_ACTIVITY_KINDS),
+                )
+                deleted_activity += max(0, cur.rowcount)
+
+        vacuumed = False
+        vacuum_needed = False
+        checkpoint_busy = False
+        reclaimable_bytes = 0
+        stopped = bool(stop is not None and stop.is_set())
+        if vacuum and not stopped:
+            conn = sqlite3.connect(self.path, timeout=max(CONNECT_TIMEOUT, 2.0), isolation_level=None)
+            try:
+                page_size = conn.execute("PRAGMA page_size").fetchone()[0]
+                freelist = conn.execute("PRAGMA freelist_count").fetchone()[0]
+                reclaimable_bytes = int(page_size) * int(freelist)
+                vacuum_needed = bool(force_vacuum or reclaimable_bytes >= self.VACUUM_MIN_FREELIST_BYTES)
+                if vacuum_needed:
+                    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                    conn.execute("VACUUM")
+                    vacuumed = True
+                    try:
+                        chk = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                        checkpoint_busy = bool(chk and chk[0])
+                    except sqlite3.OperationalError as chk_err:
+                        if is_busy(chk_err):
+                            checkpoint_busy = True
+                        else:
+                            raise
+                else:
+                    try:
+                        chk = conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+                        checkpoint_busy = bool(chk and chk[0])
+                    except sqlite3.OperationalError as chk_err:
+                        if is_busy(chk_err):
+                            checkpoint_busy = True
+                        else:
+                            raise
+            except sqlite3.OperationalError as error:
+                if not is_busy(error):
+                    raise
+            finally:
+                conn.close()
+
+        summary = {
+            "at": ts,
+            "deleted_proofs": deleted_proofs,
+            "deleted_activity": deleted_activity,
+            "reclaimable_bytes": reclaimable_bytes,
+            "vacuum_needed": vacuum_needed,
+            "vacuumed": vacuumed,
+            "checkpoint_busy": checkpoint_busy,
+        }
+        # Only advance full 24h cooldown when VACUUM wasn't needed or succeeded; retry busy/stopped VACUUM in 1h.
+        next_stamp = ts - 82800 if (vacuum_needed and not vacuumed) or stopped else ts
+        with self.connect() as db:
+            db.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", ("storage_prune_at", json.dumps(next_stamp)))
+            db.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", ("storage_prune_last", json.dumps(summary, ensure_ascii=False)))
+        return summary
 
     def _record(self, db, job, items):
         now = time.time()
@@ -627,7 +772,13 @@ class Store:
     def work_blocker_details(self, job, destination, cleanup_enabled=None):
         """Explain the first same-destination veto; work_blocker keeps its id API."""
         with self.connect() as db:
-            rows = db.execute("SELECT body FROM batches WHERE id!=? AND state!='cancelled'", (job['id'],)).fetchall()
+            rows = db.execute(
+                "SELECT body FROM batches WHERE id!=? AND state!='cancelled' "
+                "AND EXISTS (SELECT 1 FROM json_each(body,'$.work_handoffs') u "
+                "  WHERE json_extract(u.value,'$.destination')=? "
+                "  AND COALESCE(json_extract(u.value,'$.cleanup.done'),0) IN (0,''))",
+                (job['id'], destination),
+            ).fetchall()
         rank = (job.get('work_plan_at', 0), job['id'])
         for raw, in rows:
             other = json.loads(raw)

@@ -110,7 +110,7 @@ class SymediaBatchBridge(_PluginBase):
     plugin_name = "115秒传助手"
     plugin_desc = "多目录秒传视频与字幕，按小时自动重试，齐套后通过 CD2 整目录交给 Symedia。"
     plugin_icon = "https://raw.githubusercontent.com/eitelkeit0708/MoviePilot-Plugins/main/icons/115InstantUpload.png"
-    plugin_version = "2.1.5"
+    plugin_version = "2.1.6"
     plugin_author = "eitelkeit0708"
     author_url = "https://github.com/eitelkeit0708/MoviePilot-Plugins"
     plugin_config_prefix = "symediabatchbridge_"
@@ -738,6 +738,20 @@ class SymediaBatchBridge(_PluginBase):
                 if not runtime.stop.is_set():
                     from .inboxsweep import advance
                     advance(runtime.store, runtime.routes, runtime.host, runtime.cloud, runtime.stop)
+                if not runtime.stop.is_set():
+                    try:
+                        last_prune = float(runtime.store.meta("storage_prune_at", 0) or 0)
+                        if time.time() - last_prune >= 86400:
+                            pruned = runtime.store.prune_storage(stop=runtime.stop)
+                            if pruned["deleted_proofs"] or pruned["deleted_activity"] or pruned["vacuumed"]:
+                                logger.info(
+                                    f"{self.plugin_name}：已执行存储维护（清理孤儿校验证据 {pruned['deleted_proofs']} 条、"
+                                    f"过期高频活动 {pruned['deleted_activity']} 条、VACUUM={pruned['vacuumed']}）"
+                                )
+                            elif pruned.get("vacuum_needed") and not pruned.get("vacuumed"):
+                                logger.info(f"{self.plugin_name}：数据库 VACUUM 遇并发访问跳过，将在 1 小时后自动重试")
+                    except Exception as error:
+                        logger.warning(f"{self.plugin_name}：存储维护暂未完成，下轮自动重试（{type(error).__name__}）")
                 if not runtime.stop.is_set():
                     self._message = ("运行中" if history_ok else
                                      "正在接收整理记录，已入队批次继续处理" if runtime.store.incoming_count() else

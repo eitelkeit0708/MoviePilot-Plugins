@@ -14,7 +14,7 @@
 
 ## 2. fnOS 线上业务链路与插件分工矩阵
 
-线上（fnOS `moviepilot-v3`）共运行 18 个启用插件（`ImdbSource` 与 `DouBanWatching` 已按官方两步流程停用），形成“上游发现 -> 原生规则选源与洗版治理 -> 本地硬链接缓冲 -> 115/CD2 移交 Symedia -> Emby 入库反哺”的三段式闭环：
+线上（fnOS `moviepilot-v3`）共运行 13 个启用插件（`ImdbSource`、`DouBanWatching` 及 5 个国内平台探索插件已按官方两步流程停用，消除 403 抢跑与 `dispatcher.py` 广播日志风暴），形成“上游发现 -> 原生规则选源与洗版治理 -> 本地硬链接缓冲 -> 115/CD2 移交 Symedia -> Emby 入库反哺”的三段式闭环：
 
 ```text
 [自建 RSSHub / 榜单] ──> DoubanRankPlusOptimized (2.4.6, local_only) ──> 基线回填 + 创建原生洗版订阅
@@ -25,7 +25,7 @@
 [SubscribeAssistantEnhanced 0.7.14] ──(best_version_type=no，专注死种超时/暂停/扩集/纠错)
                                   │
                                   ▼ (link 硬链接到 2 条本地缓冲目录：入库 / 涂佩)
-[SymediaBatchBridge 2.1.5, local_only] ──(ffprobe残片拦截+防降级闸门 -> SHA1 -> 60m延迟 -> 24次秒传/OSS续传 -> 防降级闸门 -> CD2 整目录移交)
+[SymediaBatchBridge 2.1.6, local_only] ──(ffprobe残片拦截+防降级闸门 -> SHA1 -> 60m延迟 -> 24次秒传/OSS续传 -> 防降级闸门 -> CD2 整目录移交)
                                   │
                                   ▼ (/transfer/*)
 [Symedia (normal+always)] ──> [Emby] ──(mediaserver_sync 入库季集 + MediaServerMsg 通知)──> 反哺洗版完结核验
@@ -35,10 +35,10 @@
 | :--- | :--- | :--- | :--- |
 | `DoubanRankPlusOptimized`（豆瓣榜单订阅Plus优化版） | `plugins.v3/doubanrankplusoptimized/` (`2.4.6`)<br>`plugins.v2/doubanrankplusoptimized/` (`1.0.11`) | 线上 V3 启用（`local_only`） | 自建 RSSHub 榜单解析（`URL@@TYPE`）、数字片名保留与隐形控制符清理、来源感知 `(media_source, media_id)` 建订；支持电影独立滚动年份窗口与未来画饼片屏蔽（不影响老剧追新季）、豆瓣剧集续季/副标题按年份季精准映射 TMDB 与全路径 `require_tmdb` 禁建 `douban` 孤儿门禁（含历史等待重试平滑升级至 TMDB 与建订终极不变量）；按 `_subscription_owners` 兼容接管现名、旧署名 `"豆瓣榜单Plus优化版"` 及主实例无署名活跃洗版订阅；内置四维洗版治理（Emby 核验 + STRM 基线单调回填、按电影/剧集池隔离同名 TMDB ID、线上已切单池入库并关闭双池路由、`ResourceSelection` 同名老片/老剧三层防错配护栏（显式锁定 `media_source=TMDB`）与同档制作组亲和）；拦截 `SubscribeCompletionCheck` 确保完结且 Emby 齐套前不提前完成，执行订阅时限（`360/180/90` 天）、洗版时限（`180/90/45` 天，锚定 `wash_ready_since`）与缺失失败下载恢复（`recovery.py`），巡检识别启用 24h 实例缓存并复用宿主缓存。V3 含 Vue 3 前端。 |
 | `SubscribeAssistantEnhanced`（订阅助手增强版） | 第三方 V3（InfinityPacer, `0.7.14`） | 线上 V3 启用（`bound`） | 通用订阅运维守卫：线上**显式关闭自身自动洗版（`best_version_type="no"`）**避让豆瓣插件；负责下载超时/死种监控删种重搜（保护 `H&R`）、待定与播出间隔暂停、无下载超期清理（`365/180` 天）、平衡完结守卫与站点扩集证据、识别守卫审计与 12h 自动纠错。 |
-| `SymediaBatchBridge`（115秒传助手） | `plugins.v3/symediabatchbridge/` (`2.1.5`)<br>`plugins.v2/symediabatchbridge/` (`1.10.0`) | 线上 V3 启用（`local_only`） | 接管 2 条 MP `link` 整理缓冲路线（`入库` / `涂佩`；原 `追更`/`115upload`/`updatingshows` 链路已整体退役并合入主池）；按作品/季/集齐套视频与外挂字幕（含电影同种子站点外挂字幕放行）并持久化 `batches.sqlite3`（V3 启用 WAL）；内置轻量化 `ffprobe` 物理时长残片拦截（按文件签名缓存每文件仅探 1 次，正常正片零外部查询，可疑短片走 MP 缓存 TMDB → Emby `RunTimeTicks`（跳 Season 0 与 5s 短超时）二级核验，拒绝试看残片上传与覆盖、按库内基线恢复或回退 MP 订阅并内置 24h 单集熔断防镜像风暴、即时清理残片硬链接并按文件推送告警）与上传前/移交前双向单调防降级闸门（按电影/剧集池隔离同名 TMDB ID、隔离涂佩等专属路线、容错 CD2 FUSE 抖动）；首次 HASH 后延迟 60m，115 秒传按小时重试 24 次，未命中转原生 115 OSS 分片续传；齐套后通过 CloudDrive2 整目录（含 `{tmdb-id}`）移交 Symedia 输入目录（Symedia 采用 `normal+always` 同级直覆自动删旧），确认后清理本地整理硬链接副本并回收云端退役空目录及批次外层空壳。含 Vue 3 前端。 |
+| `SymediaBatchBridge`（115秒传助手） | `plugins.v3/symediabatchbridge/` (`2.1.6`)<br>`plugins.v2/symediabatchbridge/` (`1.10.0`) | 线上 V3 启用（`local_only`） | 接管 2 条 MP `link` 整理缓冲路线（`入库` / `涂佩`；原 `追更`/`115upload`/`updatingshows` 链路已整体退役并合入主池）；按作品/季/集齐套视频与外挂字幕（含电影同种子站点外挂字幕放行）并持久化 `batches.sqlite3`（V3 启用 WAL 及终态孤儿 `content-proof`/超期高频活动零丢失清理与受锁 `VACUUM`）；内置轻量化 `ffprobe` 物理时长残片拦截（按文件签名缓存每文件仅探 1 次，正常正片零外部查询，可疑短片走 MP 缓存 TMDB → Emby `RunTimeTicks`（跳 Season 0 与 5s 短超时）二级核验，拒绝试看残片上传与覆盖、按库内基线恢复或回退 MP 订阅并内置 24h 单集熔断防镜像风暴、即时清理残片硬链接并按文件推送告警）与上传前/移交前双向单调防降级闸门（按电影/剧集池隔离同名 TMDB ID、隔离涂佩等专属路线、容错 CD2 FUSE 抖动）；首次 HASH 后延迟 60m，115 秒传按小时重试 24 次，未命中转原生 115 OSS 分片续传；齐套后通过 CloudDrive2 整目录（含 `{tmdb-id}`）移交 Symedia 输入目录（Symedia 采用 `normal+always` 同级直覆自动删旧），确认后清理本地整理硬链接副本并回收云端退役空目录及批次外层空壳。含 Vue 3 前端。 |
 | `ChatGPTPlusUltra` | `plugins.v2/chatgptplusultra/` (`1.4.4`) | 线上 V3 兼容加载（`bound`） | **禁止**创建 `plugins.v3/chatgptplusultra/` 副本；仅监听 `NameRecognize`（MP 主程序未识别时触发），调用 `deepseek-flash` 返回严格文本证据校验的 `name/year`（原生季集解析前剥离尾部内联 `[副标题]` 防电影编号污染，清理末尾独立“第X季/Season X”标记）；分层缓存（传输失败 `30s`、格式异常 `negative_ttl` 默认 `600s`、确定性语义拒绝/放弃 `rejection_ttl` 默认 `21600s`）；内置聊天已关闭（由 MP V3 原生 Agent 覆盖）。 |
 | MP V3 原生规则与整理链 | 宿主原生（`UserFilterRuleGroups` / `CustomFilterRules` / `Directories`） | 线上核心 | 承担选源与洗版过滤（`前置过滤` + 14 个影视分类规则组（含拆分后的`国产综艺`/`外语综艺`） + 23 条自定义规则（含 `MultiSub` 与区分真无损音轨 `TrueLosslessAudio` / `LosslessAudio`））与下载整理硬链接输出，不再由插件硬改订阅 `include` 锁死画质。 |
-| 其他社区协同插件 | 第三方 V3（`bound`） | 线上启用 | `TvdbDiscover`（2.1.1）及 6 个 `DDSRem` 探索插件、`MediaServerMsg`（2.1.4）、`AutoSignIn`（3.0.10）、`SiteRefresh`（1.2）、`DownloadTorrent`（3.0.0）、`TrackerEditor`（2.0）、`PluginAutoUpdate`（2.0.3）、`PluginManagerVue`（3.0.0）；`ImdbSource`（2.1.5）与 `DouBanWatching`（1.9.9）已停用。 |
+| 其他社区协同插件 | 第三方 V3（`bound`） | 线上启用 | `TvdbDiscover`（2.1.1）、`BangumiDailyDiscover`（3.0.0）、`MediaServerMsg`（2.1.4）、`AutoSignIn`（3.0.10）、`SiteRefresh`（1.2）、`DownloadTorrent`（3.0.0）、`TrackerEditor`（2.0）、`PluginAutoUpdate`（2.0.3）、`PluginManagerVue`（3.0.0）；`ImdbSource`（2.1.5）、`DouBanWatching`（1.9.9）及 5 个国内平台探索插件（`CCTV`/`咪咕`/`芒果`/`B站`/`腾讯`）已停用。 |
 | `SubscribeAutofill` / `ShortPlayMonitorMod` | `plugins.v2/subscribeautofill/` (`3.18`)<br>`plugins.v2/shortplaymonitormod/` (`1.9`) | 仅 V2，线上未启用 | `SubscribeAutofill`（3.18 后仅在下载后复检规则并回填制作组/站点）；`ShortPlayMonitorMod`（独立短剧刮削整理）。两者当前均未迁 V3。 |
 
 ## 3. 已知架构边界与开发约束
@@ -47,7 +47,7 @@
 
 1. **禁止重造宿主核心链**：新增能力优先依托 MP V3 原生规则组、公开 `ChainEventType`（如 `ResourceSelection`、`SubscribeCompletionCheck`）或 `EventType`（如 `DownloadAdded`、`TransferComplete`）做薄钩子。严禁把原生订阅强置 `state="S"` 自建平行调度器，严禁热补丁宿主内部 Meta 函数，严禁跨插件与宿主 DB 造双写分布式事务。
 2. **历史订阅署名兼容性**：线上活跃订阅除现名 `"豆瓣榜单订阅Plus优化版"` 外，还留存早期 V2 插件名 `"豆瓣榜单Plus优化版"` 创建的历史订阅及少量手动/空署名洗版订阅。调整 `DoubanRankPlusOptimized` 的 `_subscription_owner` 匹配、完成核验或时限巡检时，必须考虑历史署名兼容并评估与 `SubscribeAssistantEnhanced` 规则（如 `SubscribeCompletionCheck` 链式拦截、`no_download_actions`）的叠加影响。
-3. **`recognize_media` 广播开销控制**：线上同时启用 `TvdbDiscover` 与 6 个平台探索插件（`ImdbSource` 已停用消除 403 抢跑阻塞）；在巡检中频繁调用 `mediachain.recognize_media(..., cache=False)` 且未命中时会触发宿主向全部在役探索插件广播，应合理控制调用频率或缓存策略。
+3. **`recognize_media` 广播开销控制**：线上已停用 `ImdbSource` 及 5 个国内平台探索插件（`CCTV`/`咪咕`/`芒果`/`B站`/`腾讯`），仅保留 `TvdbDiscover` 与 `BangumiDailyDiscover`，实测 `dispatcher.py` 识别广播已清零；后续若重新启用探索插件，需留意巡检高频 `recognize_media(..., cache=False)` 的广播放大效应。
 
 ### 插件工程与 V2 / V3 SDK 规范
 

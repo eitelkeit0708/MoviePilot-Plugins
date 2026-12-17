@@ -22,7 +22,12 @@ def plan(job, config, cloud, store):
         index, match = matches[0]
         prefix = '/'.join(parts[:index+1])
         group = groups.setdefault(prefix, {'name':parts[index], 'tmdbid':match.group(1), 'files':[]})
-        group['files'].append({**entry, 'relative':'/'.join(parts[index+1:])})
+        group['files'].append({
+            'relative': '/'.join(parts[index+1:]),
+            'sha1': entry.get('sha1'),
+            'size': entry.get('size'),
+            'local': entry.get('local'),
+        })
     if not groups:
         raise BridgeError('没有可移交的作品文件', review=True)
     if len(groups) > 64:
