@@ -108,50 +108,64 @@ def ready_to_finish(subscribe, media, library, media_chain, today):
     return release_finished(subscribe, media, media_chain, today)
 
 
-def release_finished(subscribe, media, media_chain, today):
+def release_finished_on(subscribe, media, media_chain, today):
+    """Return the verified release/finale date when scope is closed, or None if unfinished/unverified."""
     if subscribe.type == MediaType.MOVIE.value:
         released = parse_date(media.release_date)
-        return bool(released and released <= today)
+        return released if (released and released <= today) else None
 
     if not media.tmdb_id:
-        return False
+        return None
     season = getattr(subscribe, "season", None)
     total_episode = getattr(subscribe, "total_episode", None)
     if season is None or isinstance(total_episode, bool) or not isinstance(total_episode, int) or total_episode <= 0:
-        return False
+        return None
     tmdb_id = int(media.tmdb_id)
     series = media_chain.tmdb_info(tmdb_id, MediaType.TV) or {}
     if series.get("id") != tmdb_id:
-        return False
+        return None
     next_episode = series.get("next_episode_to_air") or {}
     if next_episode and (next_episode.get("season_number") is None or next_episode["season_number"] <= season):
-        return False
+        return None
     last = series.get("last_episode_to_air") or {}
     last_season = last.get("season_number")
     last_aired = parse_date(last.get("air_date"))
     terminal_series = series.get("status") in {"Ended", "Canceled"} and series.get("in_production") is not True
     if not last_aired or last_aired > today or last_season is None or last_season < season:
-        return False
+        return None
     if last_season == season and last.get("episode_number") != total_episode:
-        return False
+        return None
     if last_season == season and last.get("episode_type") == "mid_season":
-        return False
+        return None
 
     declared = next((row.get("episode_count") for row in (series.get("seasons") or [])
                      if row.get("season_number") == season), None)
     if declared != total_episode:
-        return False
+        return None
     detail = media_chain.tmdb_info(tmdb_id, MediaType.TV, season=season) or {}
     expected = set(range(1, total_episode + 1))
     rows = detail.get("episodes") or []
     episodes = {row.get("episode_number"): parse_date(row.get("air_date")) for row in rows}
     if (detail.get("season_number") != season or len(rows) != len(expected) or set(episodes) != expected
             or not all(aired and aired <= today for aired in episodes.values())):
-        return False
+        return None
     if any(row["episode_number"] == max(expected) and row.get("episode_type") == "mid_season" for row in rows):
-        return False
+        return None
     finales = {row["episode_number"] for row in rows if row.get("episode_type") == "finale"}
-    return terminal_series or last_season > season or finales == {max(expected)}
+    if not (terminal_series or last_season > season or finales == {max(expected)}):
+        return None
+    return max(episodes.values())
+
+
+def release_finished(subscribe, media, media_chain, today):
+    return release_finished_on(subscribe, media, media_chain, today) is not None
+
+
+def library_wash_window_expired(finished_on, days, today):
+    """Return True when a finished release has already aged past the configured wash window."""
+    if finished_on is None or isinstance(days, bool) or not isinstance(days, int) or days <= 0:
+        return False
+    return today >= finished_on + timedelta(days=days)
 
 
 def wash_due(ready_since, last_update, days, now):

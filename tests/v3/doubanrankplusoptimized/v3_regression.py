@@ -927,7 +927,7 @@ class HistoryPageTests(unittest.TestCase):
 
 class ContractTests(unittest.TestCase):
     def test_version_api_models_auth_and_clone_paths(self):
-        self.assertEqual(MOD.DoubanRankPlusOptimized.plugin_version, "2.4.6")
+        self.assertEqual(MOD.DoubanRankPlusOptimized.plugin_version, "2.4.7")
         f = fixture()
         apis = {api["path"]: api for api in f.plugin.get_api()}
         self.assertEqual(apis["/delete_history"]["auth"], "bear")
@@ -1011,27 +1011,29 @@ class GovernanceTests(unittest.TestCase):
         chain.systemconfig = types.SimpleNamespace(get=lambda *_: ["前置过滤", "外语电影"])
         chain.filter_torrents.return_value = [types.SimpleNamespace(pri_order=80)]
         media = copy.copy(self.f.mediachain.recognize_media.return_value)
-        media.release_date = "2025-01-01"
+        media.release_date = (MOD.current_local_now().date() - datetime.timedelta(days=30)).isoformat()
         self.assertIsNone(gov.score_media_filename(chain, media, "Work.2025.720p.strm", rule_groups=["前置过滤"]))
         self.assertEqual(gov.score_media_filename(chain, media, "Work.2025.2160p.BluRay.H.265.strm"), 80)
 
         def probe_score(_groups, torrents, mediainfo=None):
             for t in torrents:
+                if "720p" in t.title:
+                    continue
                 if "WEB-DL" in t.title and "-ADWeb" in t.title:
                     t.pri_order = 96
                     return [t]
                 if "BluRay" in t.title and "-CHDBits" in t.title:
                     t.pri_order = 85
                     return [t]
-                if "WEB-DL-HHWEB" in t.title:
+                if "WEB-DL" in t.title and "-HHWEB" in t.title:
                     t.pri_order = 78
                     return [t]
             return []
 
         chain.filter_torrents.side_effect = probe_score
-        self.assertEqual(gov.score_media_filename(chain, media, "Work.2025.2160p.WEB-DL.DoVi.H.265.strm"), 95)
-        self.assertEqual(gov.score_media_filename(chain, media, "Work.2025.2160p.BluRay.H.265.strm"), 84)
-        self.assertEqual(gov.score_media_filename(chain, media, "Work.2025.2160p.H.265.DDP 5.1.strm"), 77)
+        self.assertEqual(gov.score_media_filename(chain, media, "Work.2025.2160p.WEB-DL.DoVi.H.265.strm"), 96)
+        self.assertEqual(gov.score_media_filename(chain, media, "Work.2025.2160p.BluRay.H.265.strm"), 85)
+        self.assertEqual(gov.score_media_filename(chain, media, "Work.2025.2160p.H.265.DDP 5.1.strm"), 78)
         self.assertEqual(gov.score_media_filename(chain, media, "Work.2025.720p.strm"), 1)
         chain.filter_torrents.side_effect = lambda _g, ts, mediainfo=None: ts
         self.assertIsNone(gov.score_media_filename(chain, media, "Work.2025.2160p.WEB-DL.strm"))
@@ -1837,23 +1839,57 @@ class GovernanceTests(unittest.TestCase):
         chain = Mock()
         chain.systemconfig = types.SimpleNamespace(get=lambda *_: ["国产剧"])
 
+        blacklist_re = re.compile(
+            r"(?:[-@]|\[|【)(?:SubsPlease|VARYG|BHYS|DBD|COLLECTiVE|SRVFI|HDSPad|DepWeb|Up[\s._\-]*to[\s._\-]*21°?C)(?=$|[\s\[\](){}【】@]|\.(?:mkv|mp4|ts)\b)"
+            r"|(?<![A-Za-z0-9])(?:iPad|MiniBD|AV1|UPSCALE|720p|BDMV|BDISO|BD25|BD50)(?![A-Za-z0-9])",
+            re.IGNORECASE,
+        )
+        raw_disc_re = re.compile(r"原[盘盤]|(?<![A-Za-z0-9])(?:original|full)[\s._\-]+disc(?![A-Za-z0-9])", re.IGNORECASE)
+        disc_exempt_re = re.compile(r"(?<![A-Za-z0-9])(?:WEB[\s._/\-]*(?:DL|RIP)|REMUX|BDRIP|BRRIP|x26[45]|ENCODE)(?![A-Za-z0-9])", re.IGNORECASE)
+        web_or_src_re = re.compile(r"(?<![A-Za-z0-9])(?:WEB[\s._/\-]*(?:DL|RIP)|Blu-?Ray|REMUX)(?![A-Za-z0-9])", re.IGNORECASE)
+
         def strict_official(_groups, torrents, mediainfo=None):
             for t in torrents:
-                if "-HHWEB" in t.title or "-ADWeb" in t.title:
-                    t.pri_order = 94
+                if blacklist_re.search(t.title):
+                    continue
+                if raw_disc_re.search(t.title) and not disc_exempt_re.search(t.title):
+                    continue
+                if "-HHWEB" in t.title or "-ADWeb" in t.title or "-CHDBits" in t.title:
+                    if "VCB-Studio" in t.title:
+                        t.pri_order = 100
+                    elif "Remux" in t.title:
+                        t.pri_order = 47
+                    elif not web_or_src_re.search(t.title):
+                        continue
+                    elif ("2160p" in t.title or "UHD" in t.title) and ("DV" in t.title or "DoVi" in t.title):
+                        t.pri_order = 94
+                    elif "2160p" in t.title or "UHD" in t.title:
+                        t.pri_order = 30
+                    else:
+                        t.pri_order = 81
                     return [t]
             return []
 
         chain.filter_torrents.side_effect = strict_official
         tv_media = copy.copy(self.f.mediachain.recognize_media.return_value)
         tv_media.type = MediaType.TV
+        # Clean non-official release groups & group-less files resolve to their true spec score (no 1-point slam or pri-1 penalty).
         self.assertEqual(
-            gov.score_media_filename(chain, tv_media, "BadShow.2026.S01E01.2160p.WEB-DL.DV.H.265-GarbageGroup.mkv"),
-            1,
+            gov.score_media_filename(chain, tv_media, "塔尔萨之王.2022.S03E02.2160p.Amazon Prime.WEB-DL.H.265.DDP 5.1-COKEMV.strm"),
+            30,
+        )
+        self.assertEqual(
+            gov.score_media_filename(chain, tv_media, "塔尔萨之王.2022.S01E01.1080p.BluRay Remux.H.264.24fps.TrueHD 5.1-Symedia.strm"),
+            47,
         )
         self.assertEqual(
             gov.score_media_filename(chain, tv_media, "GoodShow.2026.S01E01.2160p.WEB-DL.DV.H.265.10-bit.strm"),
-            93,
+            94,
+        )
+        # Blacklisted GeneralFilter groups and trash tags still score 1 even after space-separated probing.
+        self.assertEqual(
+            gov.score_media_filename(chain, tv_media, "BadShow.2026.S01E01.2160p.WEB-DL.DV.H.265-HDSPad.mkv"),
+            1,
         )
 
         # 2. Movie vs TV TMDB ID namespace collision & tupei/dedup_backup exclusion + strict multi-episode parsing.
@@ -1968,24 +2004,58 @@ class GovernanceTests(unittest.TestCase):
         self.assertIsNone(wash.parse_local_datetime("not-a-date"))
         self.assertFalse(wash.wash_due("not-a-date", "2026-01-02", 10, datetime.datetime(2026, 2, 1)))
 
-        # 6. Adversarial probe edge cases (no false positives on E02/HDR10+/DTS-ES/1080i; catches -Garbage-HD/-Bad.Group/.mkv.strm)
+        # 6. True-spec probe edge cases: clean group-less & non-official archives score at full spec;
+        # GeneralFilter blacklisted groups & trash tags still score 1 (including sourceless space-separated WEB-DL probe);
+        # anime never forges -VCB-Studio.
         chain.filter_torrents.side_effect = strict_official
-        for groupless in (
+        for clean_4k in (
             "Show.2024.S01E01-E02.2160p.WEB-DL.strm",
             "Show.2024.S01E01-S01E02.2160p.WEB-DL.strm",
             "Movie.2024.2160p.WEB-DL-HDR10+.strm",
             "Movie.2024.2160p.WEB-DL.DTS-ES.strm",
-            "Movie.2024.2160p.WEB-DL-1080i.strm",
+            "塔尔萨之王.2022.S02E01.2160p.SDR.H.265.24fps.DDP.5.1.strm",
+            "塔尔萨之王.2022.S03E02.2160p.Amazon Prime.WEB-DL.H.265.DDP 5.1-COKEMV.strm",
+            "Show.2025.S01E01.2160p.WEB-DL.H.265-Amazon.strm",
+            "Show.2025.S01E01.2160p.WEB-DL.H.265-Netflix.strm",
+            "The.Web.2024.S01E01.2160p.H.265.DDP.5.1.strm",
+            "Cobweb.2023.S01E01.2160p.H.265.DDP.5.1.strm",
+            "Madame.Web.2024.2160p.H.265.DDP.5.1.strm",
+            "Tulsa.King.2022.S02E01.2160p.AMZN.WEB.DDP.5.1.H.265-FLUX.strm",
+            "Movie.2024.UHD.H.265.DDP.5.1.strm",
         ):
-            self.assertEqual(gov.score_media_filename(chain, tv_media, groupless), 93, groupless)
-        for bad_grouped in (
-            "Show.2024.S01E01.2160p.WEB-DL-Garbage-HD.mkv",
-            "Show.2024.S01E01.2160p.WEB-DL-Trash-WEB.mkv",
-            "Show.2024.S01E01.2160p.WEB-DL-Bad.Group.mkv",
-            "Show.2024.S01E01.2160p.WEB-DL-BadGroup.CHS.mkv",
-            "Show.2024.S01E01.2160p.WEB-DL-GarbageGroup.mkv.strm",
+            self.assertEqual(gov.score_media_filename(chain, tv_media, clean_4k), 30, clean_4k)
+        self.assertEqual(
+            gov.score_media_filename(chain, tv_media, "Tulsa.King.2022.S02E01.2160p.AMZN.WEB.DV.H.265.DDP.5.1-NTb.strm"),
+            94,
+        )
+        self.assertEqual(
+            gov.score_media_filename(chain, tv_media, "Madame.Web.2024.2160p.BluRay.Remux.H.265.strm"),
+            47,
+        )
+        for blacklisted_or_trash in (
+            "Show.2024.S01E01.2160p.WEB-DL-HDSPad.mkv",
+            "Show.2024.S01E01.2160p.H.265-HDSPad.strm",
+            "Show.2024.S01E01.2160p.WEB-DL-DepWeb.mkv",
+            "Show.2024.S01E01.1080p.WEB-DL-SubsPlease.mkv.strm",
+            "Show.2024.S01E01.2160p.WEB-DL-Up to 21°C.strm",
+            "Show.2024.S01E01.1080p.iPad.H.264-COKEMV.strm",
+            "Show.2024.S01E01.720p.WEB-DL.H.264-COKEMV.strm",
+            "Movie.2024.2160p.蓝光原盘.strm",
+            "Movie.2024.2160p.原盘.strm",
+            "Movie.2024.2160p.Full.Disc.strm",
+            "Movie.2024.2160p.Original.Disc.strm",
         ):
-            self.assertEqual(gov.score_media_filename(chain, tv_media, bad_grouped), 1, bad_grouped)
+            self.assertEqual(gov.score_media_filename(chain, tv_media, blacklisted_or_trash), 1, blacklisted_or_trash)
+        anime_media = copy.copy(tv_media)
+        anime_media.genre_ids = [16]
+        self.assertEqual(
+            gov.score_media_filename(chain, anime_media, "Frieren.2023.S01E01.1080p.WEB-DL.H.265.AAC.strm"),
+            81,
+        )
+        self.assertEqual(
+            gov.score_media_filename(chain, anime_media, "Frieren.2023.S01E01.1080p.BluRay.x265.FLAC-VCB-Studio.strm"),
+            100,
+        )
 
         # 7. Adversarial multi-episode edge cases (channels/decimals/chained hyphens/cross-season) + bounded root classification
         with TemporaryDirectory() as tmp2:
@@ -2493,6 +2563,217 @@ class MovieYearAndTmdbResolutionTests(unittest.TestCase):
         kept_ct, rej_ct = MOD.governance.filter_mismatched_candidates([explicit_movie_for_tv], recognizer=fake_recognizer)
         self.assertEqual(kept_ct, [])
         self.assertEqual(len(rej_ct), 1)
+
+    def test_v247_lifecycle_skip_preserves_missing_backfill_and_blocks_aged_revival(self):
+        """Regression for Tulsa King S1-S4 & aged complete shows: missing/incomplete/recent/trash seasons still subscribe; aged complete compliant seasons skip."""
+        from tempfile import TemporaryDirectory
+
+        today = datetime.date(2026, 12, 19)
+        now_dt = datetime.datetime(2026, 12, 19, 8, 0, 0)
+
+        def make_tv_media():
+            return types.SimpleNamespace(
+                type=MediaType.TV, title="塔尔萨之王", original_title="Tulsa King", year="2022",
+                title_year="塔尔萨之王 (2022)",
+                media_source=MediaSource.TMDB, media_id="153312", tmdb_id=153312,
+                genre_ids=[], vote_average=8.3, overview="", get_poster_image=lambda: "",
+                seasons={1: [1, 2], 2: [1, 2], 3: [1, 2], 4: [1, 2]},
+                season_info=[
+                    {"season_number": 1, "episode_count": 2, "air_date": "2022-11-13"},
+                    {"season_number": 2, "episode_count": 2, "air_date": "2024-09-15"},
+                    {"season_number": 3, "episode_count": 2, "air_date": "2025-09-21"},
+                    {"season_number": 4, "episode_count": 2, "air_date": "2026-12-01"},
+                ],
+            )
+
+        series_tmdb = {
+            "id": 153312,
+            "status": "Returning Series",
+            "in_production": True,
+            "last_episode_to_air": {"season_number": 4, "episode_number": 1, "air_date": "2026-12-01"},
+            "next_episode_to_air": {"season_number": 4, "episode_number": 2, "air_date": "2026-12-22"},
+            "seasons": [
+                {"season_number": 1, "episode_count": 2},
+                {"season_number": 2, "episode_count": 2},
+                {"season_number": 3, "episode_count": 2},
+                {"season_number": 4, "episode_count": 2},
+            ],
+        }
+        season_details = {
+            1: {"season_number": 1, "episodes": [
+                {"episode_number": 1, "air_date": "2022-11-13", "episode_type": "standard"},
+                {"episode_number": 2, "air_date": "2023-01-08", "episode_type": "finale"},
+            ]},
+            2: {"season_number": 2, "episodes": [
+                {"episode_number": 1, "air_date": "2024-09-15", "episode_type": "standard"},
+                {"episode_number": 2, "air_date": "2024-11-17", "episode_type": "finale"},
+            ]},
+            3: {"season_number": 3, "episodes": [
+                {"episode_number": 1, "air_date": "2025-09-21", "episode_type": "standard"},
+                {"episode_number": 2, "air_date": "2025-11-23", "episode_type": "finale"},
+            ]},
+            4: {"season_number": 4, "episodes": [
+                {"episode_number": 1, "air_date": "2026-12-01", "episode_type": "standard"},
+                {"episode_number": 2, "air_date": "2026-12-22", "episode_type": "finale"},
+            ]},
+        }
+
+        blacklist_re = re.compile(r"(?:[-@])(?:HDSPad|DepWeb)(?=$|\s)|(?<![A-Za-z0-9])720p(?![A-Za-z0-9])", re.IGNORECASE)
+
+        def filter_fn(_groups, torrents, mediainfo=None):
+            for t in torrents:
+                if blacklist_re.search(t.title):
+                    continue
+                if "-HHWEB" in t.title or "-ADWeb" in t.title or "-CHDBits" in t.title:
+                    if "Remux" in t.title:
+                        t.pri_order = 47
+                    elif "2160p" in t.title:
+                        t.pri_order = 30
+                    elif "1080p" in t.title:
+                        t.pri_order = 14
+                    else:
+                        continue
+                    return [t]
+            return []
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work = root / "TvShows" / "欧美剧" / "塔尔萨之王 (2022) {tmdb-153312}"
+            for s in (1, 2, 3):
+                (work / f"Season {s}").mkdir(parents=True)
+            # S1: -Symedia 1080p BluRay Remux (47), S2: group-less 2160p (30), S3: -COKEMV 2160p (30)
+            for ep in (1, 2):
+                (work / "Season 1" / f"塔尔萨之王.2022.S01E0{ep}.1080p.BluRay Remux.H.264.TrueHD 5.1-Symedia.strm").write_text("/s1")
+                (work / "Season 2" / f"塔尔萨之王.2022.S02E0{ep}.2160p.SDR.H.265.24fps.DDP.5.1.strm").write_text("/s2")
+                (work / "Season 3" / f"塔尔萨之王.2022.S03E0{ep}.2160p.Amazon Prime.WEB-DL.H.265.DDP 5.1-COKEMV.strm").write_text("/s3")
+
+            def build_case(emby_seasons, *, episode_wash_days=45, s3_finale_date="2025-11-23"):
+                tv_fix = fixture(mtype=MediaType.TV, title="塔尔萨之王 第四季", all_seasons=True)
+                p = tv_fix.plugin
+                p._enabled = True
+                p._strm_roots = str(root)
+                p._wash_days["episode_wash_days"] = episode_wash_days
+                p.subscribechain.systemconfig = types.SimpleNamespace(get=lambda *_: ["欧美剧"])
+                p.subscribechain.filter_torrents.side_effect = filter_fn
+                det = copy.deepcopy(season_details)
+                det[3]["episodes"][1]["air_date"] = s3_finale_date
+                tv_fix.mediachain.tmdb_info.side_effect = lambda tid, mt, season=None: (
+                    series_tmdb if season is None else det.get(season)
+                )
+                if emby_seasons is None:
+                    tv_fix.mediachain.media_exists.return_value = None
+                else:
+                    tv_fix.mediachain.media_exists.return_value = types.SimpleNamespace(
+                        type=MediaType.TV, server="Emby", itemid="42", seasons=emby_seasons,
+                    )
+                lib = Mock()
+                lib.iteminfo.return_value = types.SimpleNamespace(media_source=MediaSource.TMDB, media_id="153312")
+                return tv_fix, p, lib
+
+            # Case A: Emby has complete S1-S3 (aged > 45d, compliant non-official/group-less) & missing S4 -> S1-S3 skip, only S4 subscribes!
+            fix_a, p_a, lib_a = build_case({1: [1, 2], 2: [1, 2], 3: [1, 2]})
+            media_a = make_tv_media()
+            with patch.object(MOD, "MediaServerChain", return_value=lib_a), patch.object(MOD, "current_local_now", return_value=now_dt):
+                statuses_a = {
+                    s: p_a._DoubanRankPlusOptimized__checke_and_add_subscribe(MetaInfo("塔尔萨之王 第四季"), media_a, s, "/tv")[0]
+                    for s in (1, 2, 3, 4)
+                }
+            self.assertEqual(statuses_a, {
+                1: MOD.Status.MEDIA_EXISTS,
+                2: MOD.Status.MEDIA_EXISTS,
+                3: MOD.Status.MEDIA_EXISTS,
+                4: MOD.Status.SUBSCRIPTION_ADDED,
+            })
+            self.assertEqual(sorted(fix_a.rows.keys()), [4])
+
+            # Case B: S1 missing completely, S2 missing E02, S3 complete & aged, S4 missing -> S1, S2, S4 ALL subscribe; S3 skips!
+            fix_b, p_b, lib_b = build_case({2: [1], 3: [1, 2]})
+            with patch.object(MOD, "MediaServerChain", return_value=lib_b), patch.object(MOD, "current_local_now", return_value=now_dt):
+                statuses_b = {
+                    s: p_b._DoubanRankPlusOptimized__checke_and_add_subscribe(MetaInfo("塔尔萨之王 第四季"), media_a, s, "/tv")[0]
+                    for s in (1, 2, 3, 4)
+                }
+            self.assertEqual(statuses_b, {
+                1: MOD.Status.SUBSCRIPTION_ADDED,
+                2: MOD.Status.SUBSCRIPTION_ADDED,
+                3: MOD.Status.MEDIA_EXISTS,
+                4: MOD.Status.SUBSCRIPTION_ADDED,
+            })
+            # S2 keeps E01's true baseline (30) while marking E02 missing (0)
+            self.assertEqual(fix_b.rows[2]["episode_priority"], {"1": 30, "2": 0})
+            self.assertEqual(fix_b.rows[2]["lack_episode"], 1)
+
+            # Case C: Recently finished S3 (finished 10 days ago < 45d) -> still subscribes for wash with accurate baseline 30!
+            fix_c, p_c, lib_c = build_case({1: [1, 2], 2: [1, 2], 3: [1, 2]}, s3_finale_date="2026-12-09")
+            with patch.object(MOD, "MediaServerChain", return_value=lib_c), patch.object(MOD, "current_local_now", return_value=now_dt):
+                st_c3, _ = p_c._DoubanRankPlusOptimized__checke_and_add_subscribe(MetaInfo("塔尔萨之王 第四季"), media_a, 3, "/tv")
+            self.assertEqual(st_c3, MOD.Status.SUBSCRIPTION_ADDED)
+            self.assertEqual(fix_c.rows[3]["current_priority"], 30)
+
+            # Case D: Unlimited wash (episode_wash_days=0) -> never skips < 100 aged season.
+            fix_d, p_d, lib_d = build_case({1: [1, 2], 2: [1, 2], 3: [1, 2]}, episode_wash_days=0)
+            with patch.object(MOD, "MediaServerChain", return_value=lib_d), patch.object(MOD, "current_local_now", return_value=now_dt):
+                st_d3, _ = p_d._DoubanRankPlusOptimized__checke_and_add_subscribe(MetaInfo("塔尔萨之王 第四季"), media_a, 3, "/tv")
+            self.assertEqual(st_d3, MOD.Status.SUBSCRIPTION_ADDED)
+            self.assertEqual(fix_d.rows[3]["current_priority"], 30)
+
+            # Case E: Aged complete S3 has ONE blacklisted/720p trash episode (min score == 1) -> does NOT skip; upgrades ONLY bad ep!
+            (work / "Season 3" / "塔尔萨之王.2022.S03E02.2160p.Amazon Prime.WEB-DL.H.265.DDP 5.1-COKEMV.strm").unlink()
+            (work / "Season 3" / "塔尔萨之王.2022.S03E02.2160p.H.265-HDSPad.strm").write_text("/trash")
+            fix_e, p_e, lib_e = build_case({3: [1, 2]})
+            with patch.object(MOD, "MediaServerChain", return_value=lib_e), patch.object(MOD, "current_local_now", return_value=now_dt):
+                st_e3, _ = p_e._DoubanRankPlusOptimized__checke_and_add_subscribe(MetaInfo("塔尔萨之王 第四季"), media_a, 3, "/tv")
+            self.assertEqual(st_e3, MOD.Status.SUBSCRIPTION_ADDED)
+            self.assertEqual(fix_e.rows[3]["episode_priority"], {"1": 30, "2": 1})
+            self.assertEqual(fix_e.rows[3]["current_priority"], 1)
+
+            # Case F: Aged complete Movie (> 180d) skips; recent Movie (< 180d) still subscribes!
+            m_dir = root / "Movies" / "外语电影" / "OldFilm (2024) {tmdb-777}"
+            m_dir.mkdir(parents=True)
+            (m_dir / "OldFilm.2024.2160p.WEB-DL.H.265-COKEMV.strm").write_text("/m")
+            m_fix = fixture(mtype=MediaType.MOVIE, title="OldFilm", all_seasons=False)
+            mp = m_fix.plugin
+            mp._enabled = True
+            mp._strm_roots = str(root)
+            mp.subscribechain.systemconfig = types.SimpleNamespace(get=lambda *_: ["外语电影"])
+            mp.subscribechain.filter_torrents.side_effect = filter_fn
+            m_fix.mediachain.media_exists.return_value = types.SimpleNamespace(
+                type=MediaType.MOVIE, server="Emby", itemid="77", seasons=None,
+            )
+            m_lib = Mock()
+            m_lib.iteminfo.return_value = types.SimpleNamespace(media_source=MediaSource.TMDB, media_id="777")
+            m_aged = types.SimpleNamespace(
+                type=MediaType.MOVIE, title="OldFilm", original_title="OldFilm", year="2024",
+                title_year="OldFilm (2024)",
+                release_date="2024-06-01", media_source=MediaSource.TMDB, media_id="777", tmdb_id=777,
+                genre_ids=[], vote_average=8.0, overview="", get_poster_image=lambda: "",
+            )
+            with patch.object(MOD, "MediaServerChain", return_value=m_lib), patch.object(MOD, "current_local_now", return_value=now_dt):
+                st_aged, _ = mp._DoubanRankPlusOptimized__checke_and_add_subscribe(MetaInfo("OldFilm"), m_aged, None, "/movies")
+                self.assertEqual(st_aged, MOD.Status.MEDIA_EXISTS)
+                m_recent = copy.copy(m_aged)
+                m_recent.release_date = "2026-11-01"
+                st_rec, _ = mp._DoubanRankPlusOptimized__checke_and_add_subscribe(MetaInfo("OldFilm"), m_recent, None, "/movies")
+                self.assertEqual(st_rec, MOD.Status.SUBSCRIPTION_ADDED)
+                self.assertEqual(m_fix.rows[None]["current_priority"], 30)
+
+                # Case G (P1-3): Manual retry on MEDIA_EXISTS record passes allow_aged_wash=True and creates sub,
+                # while bool wash_days is rejected and TMDB failure in release_finished_on degrades safely (P2-1/P2-2).
+                self.assertFalse(MOD.wash.library_wash_window_expired(datetime.date(2024, 6, 1), True, today))
+                m_fix.rows.clear()
+                st_manual, _ = mp._DoubanRankPlusOptimized__checke_and_add_subscribe(
+                    MetaInfo("OldFilm"), m_aged, None, "/movies", allow_aged_wash=True,
+                )
+                self.assertEqual(st_manual, MOD.Status.SUBSCRIPTION_ADDED)
+                self.assertEqual(m_fix.rows[None]["current_priority"], 30)
+
+                # Case H (P2-1): TMDB outage inside release_finished_on fails open to subscription creation instead of SUBSCRIPTION_FAILED.
+                fix_h, p_h, lib_h = build_case({1: [1, 2]})
+                fix_h.mediachain.tmdb_info.side_effect = RuntimeError("tmdb timeout")
+                with patch.object(MOD, "MediaServerChain", return_value=lib_h):
+                    st_h1, _ = p_h._DoubanRankPlusOptimized__checke_and_add_subscribe(MetaInfo("塔尔萨之王 第四季"), media_a, 1, "/tv")
+                self.assertEqual(st_h1, MOD.Status.SUBSCRIPTION_ADDED)
+                self.assertEqual(fix_h.rows[1]["current_priority"], 47)
 
 
 if __name__ == "__main__":

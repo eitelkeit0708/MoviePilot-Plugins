@@ -737,16 +737,7 @@ def test_t9_v211_namespace_isolation_category_propagation_fuse_resilience_and_mu
     assert qg._extract_season_episodes("Show.S01E24-S02E01.2160p.WEB-DL.strm") == ([(1, 24), (2, 1)], False)
     assert qg._extract_season_episodes("Show.S00E01-S01E01.2160p.WEB-DL.strm") == ([(1, 1)], True)
 
-    # 9f: Explicit release group detection + MPHost.score_media_candidate never inflates rejected real groups
-    assert qg.has_explicit_release_group("BadShow.2026.S01E01.2160p.WEB-DL.DV.H.265-GarbageGroup") is True
-    assert qg.has_explicit_release_group("BadShow.2026.S01E01.2160p.WEB-DL-Garbage-HD") is True
-    assert qg.has_explicit_release_group("BadShow.2026.S01E01.2160p.WEB-DL-Bad.Group") is True
-    assert qg.has_explicit_release_group("BadShow.2026.S01E01.2160p.WEB-DL-BadGroup.CHS") is True
-    assert qg.has_explicit_release_group("GoodShow.2026.S01E01.2160p.WEB-DL.DV.H.265.10-bit") is False
-    assert qg.has_explicit_release_group("GoodShow.2026.S01E01.2160p.BluRay.DTS-HD") is False
-    assert qg.has_explicit_release_group("GoodShow.2026.S01E01-E02.2160p.WEB-DL") is False
-    assert qg.has_explicit_release_group("GoodShow.2026.S01E01.2160p.WEB-DL-HDR10+") is False
-    assert qg.has_explicit_release_group("GoodShow.2026.S01E01.2160p.BluRay.DTS-ES") is False
+    # 9f: True-spec scoring preserves GeneralFilter rejections while never slamming clean non-official / group-less files
     assert qg.normalize_media_stem_for_rules("Bad.2026.2160p.WEB-DL-GarbageGroup.mkv.strm") == "Bad.2026.2160p.WEB-DL-GarbageGroup"
 
     # Bounded strm_root classification & URL / rsplit("/media/") strm_target_alive check
@@ -773,17 +764,26 @@ def test_t9_v211_namespace_isolation_category_propagation_fuse_resilience_and_mu
     monkeypatch.setattr(sys.modules["app.sdk.media"], "TorrentInfo", lambda **kw: types.SimpleNamespace(pri_order=0, **kw), raising=False)
     mp_host = modules.host.MPHost(config, chain=object(), extensions=(".mkv", ".strm"))
 
+    gf_blacklist = re.compile(
+        r"(?:[-@]|\[|【)(?:SubsPlease|VARYG|BHYS|DBD|COLLECTiVE|SRVFI|HDSPad|DepWeb|Up[\s._\-]*to[\s._\-]*21°?C)(?=$|[\s\[\](){}【】@]|\.(?:mkv|mp4|ts)\b)"
+        r"|(?<![A-Za-z0-9])(?:iPad|MiniBD|AV1|UPSCALE|720p)(?![A-Za-z0-9])",
+        re.IGNORECASE,
+    )
+
     def strict_filter(_groups, torrents, mediainfo=None):
         for t in torrents:
-            if "-HHWEB" in t.title or "-ADWeb" in t.title:
+            if gf_blacklist.search(t.title):
+                continue
+            if "-HHWEB" in t.title or "-ADWeb" in t.title or "-CHDBits" in t.title:
                 t.pri_order = 94
                 return [t]
         return []
 
     fake_sc = types.SimpleNamespace(filter_torrents=strict_filter)
     monkeypatch.setattr(mp_host, "_scoring_context", lambda: (fake_sc, ["国产剧"]))
-    assert mp_host.score_media_candidate("BadShow.2026.S01E01.2160p.WEB-DL.DV.H.265-GarbageGroup.mkv", {"type": "电视剧", "category": "国产剧"}) == 1
-    assert mp_host.score_media_candidate("GoodShow.2026.S01E01.2160p.WEB-DL.DV.H.265.10-bit.strm", {"type": "电视剧", "category": "国产剧"}) == 93
+    assert mp_host.score_media_candidate("BadShow.2026.S01E01.2160p.WEB-DL.DV.H.265-HDSPad.mkv", {"type": "电视剧", "category": "国产剧"}) == 1
+    assert mp_host.score_media_candidate("GoodShow.2026.S01E01.2160p.WEB-DL.DV.H.265.10-bit.strm", {"type": "电视剧", "category": "国产剧"}) == 94
+    assert mp_host.score_media_candidate("GoodShow.2026.S01E01.2160p.WEB-DL.DV.H.265-COKEMV.strm", {"type": "电视剧", "category": "国产剧"}) == 94
 
     # 9g: Timezone-aware parsing of MP naive datetimes under settings.TZ
     import sys
@@ -1866,5 +1866,758 @@ def test_split_variety_categories_and_legacy_disambiguation(modules, config_valu
     assert len(captured_ctxs) == 1
     assert captured_ctxs[0].get("category") == "外语综艺"
     assert not captured_ctxs[0].get("media_category_id")
+
+
+def test_v217_identical_library_duplicate_guard_partial_full_and_safety_boundaries(modules, config_values, tmp_path):
+    """v2.1.7: Real-world 此刻的生活 E26 overlapping pack skips exact duplicate while allowing new/upgraded/deleted/FUSE-err cases."""
+    config_values["cleanup_local"] = True
+    config = modules.domain.Config.parse(config_values)
+    store = modules.store.Store(tmp_path / "data")
+    strm_root = tmp_path / "strm"
+    cloud_media_root = tmp_path / "cloudnas" / "media"
+    now = time.time()
+
+    # 1. Partial overlapping HHWEB pack (real specimen: DDP.5.1 vs DDP 5.1 spacing rewrite by Symedia):
+    #    E26 is already archived with identical byte size; E25 is ADWeb (different group/size); E27 is brand-new.
+    e26_bytes = b"exact-hhweb-e26-payload" * 100
+    e25_old_bytes = b"adweb-e25-old" * 90
+    e25_new_bytes = b"hhweb-e25-new" * 110
+    e27_bytes = b"hhweb-e27-new" * 105
+
+    lib_e26 = _write_media(
+        cloud_media_root / "TvShows/国产剧/此刻的生活 (2026) {tmdb-304083}/Season 1/此刻的生活.2026.S01E26.2160p.WEB-DL.DV.H.265.DDP 5.1-HHWEB.mkv",
+        e26_bytes,
+    )
+    lib_e25 = _write_media(
+        cloud_media_root / "TvShows/国产剧/此刻的生活 (2026) {tmdb-304083}/Season 1/此刻的生活.2026.S01E25.2160p.WEB-DL.DV.H.265.DDP 5.1-ADWeb.mkv",
+        e25_old_bytes,
+    )
+    _write_strm(
+        strm_root / "TvShows/国产剧/此刻的生活 (2026) {tmdb-304083}/Season 1/此刻的生活.2026.S01E26.2160p.WEB-DL.DV.H.265.DDP 5.1-HHWEB.strm",
+        str(lib_e26),
+        mtime=now - 86400,
+    )
+    _write_strm(
+        strm_root / "TvShows/国产剧/此刻的生活 (2026) {tmdb-304083}/Season 1/此刻的生活.2026.S01E25.2160p.WEB-DL.DV.H.265.DDP 5.1-ADWeb.strm",
+        str(lib_e25),
+        mtime=now - 86400,
+    )
+
+    inc_e25 = _write_media(
+        Path(config.local_root) / "电视剧/国产剧/此刻的生活 (2026) {tmdb-304083}/Season 1/此刻的生活.2026.S01E25.2160p.WEB-DL.DV.H.265.DDP.5.1-HHWEB.mkv",
+        e25_new_bytes,
+    )
+    inc_e26 = _write_media(
+        Path(config.local_root) / "电视剧/国产剧/此刻的生活 (2026) {tmdb-304083}/Season 1/此刻的生活.2026.S01E26.2160p.WEB-DL.DV.H.265.DDP.5.1-HHWEB.mkv",
+        e26_bytes,
+    )
+    inc_e27 = _write_media(
+        Path(config.local_root) / "电视剧/国产剧/此刻的生活 (2026) {tmdb-304083}/Season 1/此刻的生活.2026.S01E27.2160p.WEB-DL.DV.H.265.DDP.5.1-HHWEB.mkv",
+        e27_bytes,
+    )
+    m_base = {"title": "此刻的生活", "type": "电视剧", "category": "国产剧", "media_source": "themoviedb", "media_id": "304083"}
+    cands = [
+        {"local": str(inc_e25), "history_id": 901, "media": {**m_base, "seasons": "S01", "episodes": "E25"}},
+        {"local": str(inc_e26), "history_id": 902, "media": {**m_base, "seasons": "S01", "episodes": "E26"}},
+        {"local": str(inc_e27), "history_id": 903, "media": {**m_base, "seasons": "S01", "episodes": "E27"}},
+    ]
+    job = store.observe(
+        instance="SymediaBatchBridge", download_hash="a1" * 20, downloader="qbit",
+        title="此刻的生活", history_id=901, routing=config.routing(), cleanup_local=True,
+        media=m_base, handoff_layout="work",
+    )
+    cloud = FakeCloud()
+    host = FakeHost([strm_root], lambda _j: list(_j.get("owned_candidates") or cands), origin_ts=now, cloud=cloud)
+    saved = _run_until_settled(modules.engine.Engine(store, config, host, cloud, Event()), store, job["id"])
+
+    assert saved["state"] == "handed_off"
+    assert {Path(f["local"]).name for f in saved["files"]} == {inc_e25.name, inc_e27.name}
+    assert {Path(f["local"]).name for f in saved["superseded_files"]} == {inc_e26.name}
+    assert saved["superseded_files"][0]["superseded_detail"]["reason"] == "identical_library_duplicate"
+    assert saved["superseded_files"][0]["superseded_detail"]["match_basis"] == "live_strm_stem_and_size"
+    assert not cloud.exists("/115/Symedia待归档/此刻的生活 (2026) {tmdb-304083}/Season 1/" + inc_e26.name)
+    assert cloud.exists("/115/Symedia待归档/此刻的生活 (2026) {tmdb-304083}/Season 1/" + inc_e25.name)
+    assert cloud.exists("/115/Symedia待归档/此刻的生活 (2026) {tmdb-304083}/Season 1/" + inc_e27.name)
+    # Cleanup removes local hardlinks for BOTH handed-off files and skipped duplicate E26
+    modules.cleanup.cleanup(store, saved, config, Event())
+    assert not inc_e26.exists() and not inc_e25.exists() and not inc_e27.exists()
+
+    # 2. Full duplicate batch (1-file re-transfer of already archived E26) -> cancelled pre-upload, 0 upload calls
+    inc_e26_again = _write_media(
+        Path(config.local_root) / "电视剧/国产剧/此刻的生活 (2026) {tmdb-304083}/Season 1/此刻的生活.2026.S01E26.2160p.WEB-DL.DV.H.265.DDP.5.1-HHWEB.mkv",
+        e26_bytes,
+    )
+    cands_full = [{"local": str(inc_e26_again), "history_id": 904, "media": {**m_base, "seasons": "S01", "episodes": "E26"}}]
+    job_full = store.observe(
+        instance="SymediaBatchBridge", download_hash="a2" * 20, downloader="qbit",
+        title="此刻的生活", history_id=904, routing=config.routing(), cleanup_local=True,
+        media=m_base, handoff_layout="work",
+    )
+    host_full = FakeHost([strm_root], lambda _j: cands_full, origin_ts=now + 60, cloud=cloud)
+    modules.engine.Engine(store, config, host_full, cloud, Event()).process(job_full)
+    saved_full = store.get(job_full["id"])
+    assert saved_full["state"] == "cancelled"
+    assert saved_full["completion_basis"] == "superseded_by_library"
+    assert host_full.upload_calls == 0
+    assert "Symedia 历史去重卡滞" in saved_full["message"]
+    modules.cleanup.cleanup(store, saved_full, config, Event())
+    assert not inc_e26_again.exists()
+
+    # 3. Proof 2: Aggressive Symedia rename (stem differs) + prior handed_off batch exact work subpath/size + live library target same size -> SKIPPED
+    renamed_bytes = b"renamed-ep-payload" * 80
+    lib_renamed = _write_media(
+        cloud_media_root / "TvShows/国产剧/改名测试 (2026) {tmdb-9001}/Season 1/改名测试 - S01E03 - 终极版.mkv",
+        renamed_bytes,
+    )
+    _write_strm(
+        strm_root / "TvShows/国产剧/改名测试 (2026) {tmdb-9001}/Season 1/改名测试 - S01E03 - 终极版.strm",
+        str(lib_renamed),
+        mtime=now - 7200,
+    )
+    prior_job = store.observe(
+        instance="SymediaBatchBridge", download_hash="a3" * 20, downloader="qbit",
+        title="改名测试", history_id=905, routing=config.routing(), cleanup_local=False,
+        media={"title": "改名测试", "type": "电视剧", "media_source": "themoviedb", "media_id": "9001"},
+        handoff_layout="work",
+    )
+    prior_job.update(
+        state="handed_off",
+        handed_off_at=now - 7200,
+        files=[{
+            "relative": "电视剧/国产剧/改名测试 (2026) {tmdb-9001}/Season 1/改名测试.2026.S01E03.2160p.WEB-DL.DV-HHWEB.mkv",
+            "size": len(renamed_bytes),
+            "sha1": sha1(renamed_bytes).hexdigest(),
+        }],
+        work_handoffs=[{
+            "source": "/115/MP暂存/" + prior_job["id"] + "/电视剧/国产剧/改名测试 (2026) {tmdb-9001}",
+            "destination": "/115/Symedia待归档/改名测试 (2026) {tmdb-9001}",
+            "prefix": "电视剧/国产剧/改名测试 (2026) {tmdb-9001}",
+            "id": "900101",
+            "tmdbid": "9001",
+            "phase": "arrived",
+            "files": [{
+                "relative": "Season 1/改名测试.2026.S01E03.2160p.WEB-DL.DV-HHWEB.mkv",
+                "size": len(renamed_bytes),
+                "sha1": sha1(renamed_bytes).hexdigest(),
+            }],
+            "cleanup": {"done": True},
+        }],
+    )
+    store.save(prior_job)
+    inc_renamed = _write_media(
+        Path(config.local_root) / "电视剧/国产剧/改名测试 (2026) {tmdb-9001}/Season 1/改名测试.2026.S01E03.2160p.WEB-DL.DV-HHWEB.mkv",
+        renamed_bytes,
+    )
+    m_ren = {"title": "改名测试", "type": "电视剧", "category": "国产剧", "media_source": "themoviedb", "media_id": "9001"}
+    job_ren = store.observe(
+        instance="SymediaBatchBridge", download_hash="a4" * 20, downloader="qbit",
+        title="改名测试", history_id=906, routing=config.routing(), cleanup_local=False,
+        media=m_ren, handoff_layout="work",
+    )
+    host_ren = FakeHost(
+        [strm_root],
+        lambda _j: [{"local": str(inc_renamed), "history_id": 906, "media": m_ren}],
+        origin_ts=now,
+        cloud=cloud,
+    )
+    modules.engine.Engine(store, config, host_ren, cloud, Event()).process(job_ren)
+    saved_ren = store.get(job_ren["id"])
+    assert saved_ren["state"] == "cancelled"
+    assert saved_ren["superseded_by"][0]["match_basis"] == "handed_off_path_and_live_size"
+    assert saved_ren["superseded_by"][0]["prior_batch"] == prior_job["id"]
+
+    # 4. Safety boundary A: User deleted library target from 115 (and prior handoff > 10m ago & cleaned) -> ALLOWED!
+    lib_renamed.unlink()
+    job_redl = store.observe(
+        instance="SymediaBatchBridge", download_hash="a5" * 20, downloader="qbit",
+        title="改名测试", history_id=907, routing=config.routing(), cleanup_local=False,
+        media=m_ren, handoff_layout="work",
+    )
+    cloud_redl = FakeCloud()
+    host_redl = FakeHost(
+        [strm_root],
+        lambda _j: [{"local": str(inc_renamed), "history_id": 907, "media": m_ren}],
+        origin_ts=now + 100,
+        cloud=cloud_redl,
+    )
+    saved_redl = _run_until_settled(modules.engine.Engine(store, config, host_redl, cloud_redl, Event()), store, job_redl["id"])
+    assert saved_redl["state"] == "handed_off"
+
+    # 5. Safety boundary B: PROPER/REPACK with different byte size (same episode, newer grab) -> ALLOWED!
+    # Mark batch #1's work_handoff as consumed/cleaned by Symedia so work_blocker allows next handoff for same work.
+    j1 = store.get(job["id"])
+    j1["work_handoffs"][0]["cleanup"] = {"done": True}
+    store.save(j1)
+    repack_bytes = e26_bytes + b"-proper-fix"
+    inc_repack = _write_media(
+        Path(config.local_root) / "电视剧/国产剧/此刻的生活 (2026) {tmdb-304083}/Season 1/此刻的生活.2026.S01E26.2160p.WEB-DL.DV.H.265.DDP.5.1-HHWEB.mkv",
+        repack_bytes,
+    )
+    job_repack = store.observe(
+        instance="SymediaBatchBridge", download_hash="a6" * 20, downloader="qbit",
+        title="此刻的生活", history_id=908, routing=config.routing(), cleanup_local=False,
+        media=m_base, handoff_layout="work",
+    )
+    cloud_repack = FakeCloud()
+    host_repack = FakeHost(
+        [strm_root],
+        lambda _j: [{"local": str(inc_repack), "history_id": 908, "media": m_base}],
+        origin_ts=now + 200,
+        cloud=cloud_repack,
+    )
+    saved_repack = _run_until_settled(modules.engine.Engine(store, config, host_repack, cloud_repack, Event()), store, job_repack["id"])
+    assert saved_repack["state"] == "handed_off"
+
+    # 6. Proof 3: Rapid back-to-back overlapping batch within 10m sync lag (before STRM exists) -> SKIPPED!
+    inc_e27_again = _write_media(
+        Path(config.local_root) / "电视剧/国产剧/此刻的生活 (2026) {tmdb-304083}/Season 1/此刻的生活.2026.S01E27.2160p.WEB-DL.DV.H.265.DDP.5.1-HHWEB.mkv",
+        e27_bytes,
+    )
+    job_sync_dup = store.observe(
+        instance="SymediaBatchBridge", download_hash="a7" * 20, downloader="qbit",
+        title="此刻的生活", history_id=909, routing=config.routing(), cleanup_local=False,
+        media=m_base, handoff_layout="work",
+    )
+    host_sync_dup = FakeHost(
+        [strm_root],
+        lambda _j: [{"local": str(inc_e27_again), "history_id": 909, "media": m_base}],
+        origin_ts=now + 300,
+        cloud=cloud_repack,
+    )
+    modules.engine.Engine(store, config, host_sync_dup, cloud_repack, Event()).process(job_sync_dup)
+    saved_sync_dup = store.get(job_sync_dup["id"])
+    assert saved_sync_dup["state"] == "cancelled"
+    assert saved_sync_dup["superseded_by"][0]["match_basis"] == "recent_handed_off_exact_path"
+
+    # 7. Safety boundary C: Genuine upgrade (1080p -> 2160p DV, even with identical byte size) -> ALLOWED!
+    same_size_bytes = b"x" * 4096
+    lib_1080 = _write_media(
+        cloud_media_root / "TvShows/国产剧/升级测试 (2026) {tmdb-9002}/Season 1/升级测试.2026.S01E01.1080p.WEB-DL-HHWEB.mkv",
+        same_size_bytes,
+    )
+    _write_strm(
+        strm_root / "TvShows/国产剧/升级测试 (2026) {tmdb-9002}/Season 1/升级测试.2026.S01E01.1080p.WEB-DL-HHWEB.strm",
+        str(lib_1080),
+        mtime=now - 3600,
+    )
+    inc_4k_dv = _write_media(
+        Path(config.local_root) / "电视剧/国产剧/升级测试 (2026) {tmdb-9002}/Season 1/升级测试.2026.S01E01.2160p.WEB-DL.DV-HHWEB.mkv",
+        same_size_bytes,
+    )
+    m_upg = {"title": "升级测试", "type": "电视剧", "category": "国产剧", "media_source": "themoviedb", "media_id": "9002"}
+    job_upg = store.observe(
+        instance="SymediaBatchBridge", download_hash="a8" * 20, downloader="qbit",
+        title="升级测试", history_id=910, routing=config.routing(), cleanup_local=False,
+        media=m_upg, handoff_layout="work",
+    )
+    cloud_upg = FakeCloud()
+    host_upg = FakeHost(
+        [strm_root],
+        lambda _j: [{"local": str(inc_4k_dv), "history_id": 910, "media": m_upg}],
+        origin_ts=now + 400,
+        cloud=cloud_upg,
+    )
+    saved_upg = _run_until_settled(modules.engine.Engine(store, config, host_upg, cloud_upg, Event()), store, job_upg["id"])
+    assert saved_upg["state"] == "handed_off"
+
+
+def test_v217_auditor_edge_cases_cleanup_inbox_fuse_sha1_prefix_tupei_nulls(modules, config_values, tmp_path, monkeypatch):
+    """v2.1.7 auditor hardening: Proof 3 cleanup_inbox/released/ordering, FUSE fail-open, Checkpoint 2 SHA1, subtitle, tupei, cd2_prefix, size=0, JSON nulls."""
+    now = time.time()
+
+    # A. cleanup_inbox=False + 30-day-old handed_off (cleanup.done=False) + deleted 115 target -> MUST ALLOW re-download!
+    cfg_no_clean = {**config_values, "cleanup_inbox": False, "cleanup_local": False}
+    config_nc = modules.domain.Config.parse(cfg_no_clean)
+    store = modules.store.Store(tmp_path / "data_edge")
+    strm_root = tmp_path / "strm_edge"
+    cloud_media = tmp_path / "cloud_edge" / "media"
+    (cloud_media / "TvShows").mkdir(parents=True)
+
+    payload_a = b"deleted-30d-ago-payload" * 60
+    old_job = store.observe(
+        instance="SymediaBatchBridge", download_hash="b1" * 20, downloader="qbit",
+        title="旧剧重下", history_id=1001, routing=config_nc.routing(), cleanup_local=False,
+        media={"title": "旧剧重下", "type": "电视剧", "media_source": "themoviedb", "media_id": "9101"},
+        handoff_layout="work",
+    )
+    old_job.update(
+        state="handed_off",
+        handed_off_at=now - 30 * 86400,
+        files=[{
+            "relative": "电视剧/国产剧/旧剧重下 (2026) {tmdb-9101}/Season 1/旧剧重下.2026.S01E01.2160p.WEB-DL.DV-HHWEB.mkv",
+            "size": len(payload_a),
+            "sha1": sha1(payload_a).hexdigest(),
+        }],
+        work_handoffs=[{
+            "source": "/115/MP暂存/" + old_job["id"] + "/电视剧/国产剧/旧剧重下 (2026) {tmdb-9101}",
+            "destination": "/115/Symedia待归档/旧剧重下 (2026) {tmdb-9101}",
+            "prefix": "电视剧/国产剧/旧剧重下 (2026) {tmdb-9101}",
+            "id": "910101",
+            "tmdbid": "9101",
+            "phase": "arrived",
+            "files": [{
+                "relative": "Season 1/旧剧重下.2026.S01E01.2160p.WEB-DL.DV-HHWEB.mkv",
+                "size": len(payload_a),
+                "sha1": sha1(payload_a).hexdigest(),
+            }],
+            "cleanup": {"done": False},
+        }],
+    )
+    store.save(old_job)  # Note: store.save refreshes `updated = now` even though handed_off_at = now - 30d!
+
+    inc_a = _write_media(
+        Path(config_nc.local_root) / "电视剧/国产剧/旧剧重下 (2026) {tmdb-9101}/Season 1/旧剧重下.2026.S01E01.2160p.WEB-DL.DV-HHWEB.mkv",
+        payload_a,
+    )
+    m_a = {"title": "旧剧重下", "type": "电视剧", "category": "国产剧", "media_source": "themoviedb", "media_id": "9101"}
+    redl_job = store.observe(
+        instance="SymediaBatchBridge", download_hash="b2" * 20, downloader="qbit",
+        title="旧剧重下", history_id=1002, routing=config_nc.routing(), cleanup_local=False,
+        media=m_a, handoff_layout="work",
+    )
+    cloud_a = FakeCloud()
+    host_a = FakeHost([strm_root], lambda _j: [{"local": str(inc_a), "history_id": 1002, "media": m_a}], origin_ts=now, cloud=cloud_a)
+    # Note: work_blocker blocks only if cleanup_enabled is True/holding, so simulate old_job as released for handoff or verify pre-upload NOT cancelled!
+    modules.engine.Engine(store, config_nc, host_a, cloud_a, Event()).process(redl_job)
+    assert store.get(redl_job["id"])["state"] != "cancelled", "cleanup_inbox=False 30d-old handoff must NOT falsely cancel deleted re-download"
+
+    # B. cleanup_inbox=True + work_release_valid=True (already moved out of Symedia inbox, 20m old) + deleted target -> MUST ALLOW!
+    cfg_clean = {**config_values, "cleanup_inbox": True, "cleanup_local": True}
+    config_c = modules.domain.Config.parse(cfg_clean)
+    payload_b = b"released-holding-payload" * 55
+    rel_job = store.observe(
+        instance="SymediaBatchBridge", download_hash="b3" * 20, downloader="qbit",
+        title="退役放行", history_id=1003, routing=config_c.routing(), cleanup_local=False,
+        media={"title": "退役放行", "type": "电视剧", "media_source": "themoviedb", "media_id": "9102"},
+        handoff_layout="work",
+    )
+    unit_b = {
+        "source": "/115/MP暂存/" + rel_job["id"] + "/电视剧/国产剧/退役放行 (2026) {tmdb-9102}",
+        "destination": "/115/Symedia待归档/退役放行 (2026) {tmdb-9102}",
+        "prefix": "电视剧/国产剧/退役放行 (2026) {tmdb-9102}",
+        "id": "910201",
+        "tmdbid": "9102",
+        "phase": "arrived",
+        "files": [{
+            "relative": "Season 1/退役放行.2026.S01E01.2160p.WEB-DL.DV-HHWEB.mkv",
+            "size": len(payload_b),
+            "sha1": sha1(payload_b).hexdigest(),
+        }],
+    }
+    unit_b["cleanup"] = {
+        "done": False,
+        "phase": "holding",
+        "id": "910201",
+        "released_directory_id": "910201",
+        "inbox_released_at": now - 900,
+        "source": unit_b["destination"],
+        "holding": store.work_holding_path(rel_job, unit_b, "work0"),
+    }
+    rel_job.update(state="handed_off", handed_off_at=now - 1200, work_handoffs=[unit_b], files=[{
+        "relative": "电视剧/国产剧/退役放行 (2026) {tmdb-9102}/Season 1/退役放行.2026.S01E01.2160p.WEB-DL.DV-HHWEB.mkv",
+        "size": len(payload_b),
+        "sha1": sha1(payload_b).hexdigest(),
+    }])
+    store.save(rel_job)
+    assert store.work_release_valid(rel_job, unit_b, 0) is True
+    inc_b = _write_media(
+        Path(config_c.local_root) / "电视剧/国产剧/退役放行 (2026) {tmdb-9102}/Season 1/退役放行.2026.S01E01.2160p.WEB-DL.DV-HHWEB.mkv",
+        payload_b,
+    )
+    m_b = {"title": "退役放行", "type": "电视剧", "category": "国产剧", "media_source": "themoviedb", "media_id": "9102"}
+    job_b2 = store.observe(
+        instance="SymediaBatchBridge", download_hash="b4" * 20, downloader="qbit",
+        title="退役放行", history_id=1004, routing=config_c.routing(), cleanup_local=False,
+        media=m_b, handoff_layout="work",
+    )
+    cloud_b = FakeCloud()
+    host_b = FakeHost([strm_root], lambda _j: [{"local": str(inc_b), "history_id": 1004, "media": m_b}], origin_ts=now, cloud=cloud_b)
+    saved_b2 = _run_until_settled(modules.engine.Engine(store, config_c, host_b, cloud_b, Event()), store, job_b2["id"])
+    assert saved_b2["state"] == "handed_off"
+
+    # C. Explicit JSON null in work_handoffs + old stuck batch updated=now must NOT mask fresh 2-min handoff
+    import sqlite3
+    null_job = store.observe(
+        instance="SymediaBatchBridge", download_hash="b5" * 20, downloader="qbit",
+        title="空字段兼容", history_id=1005, routing=config_c.routing(), cleanup_local=False,
+        handoff_layout="work",
+    )
+    with sqlite3.connect(store.path) as db:
+        db.execute(
+            "UPDATE batches SET state='handed_off', body=? WHERE id=?",
+            ('{"id":"' + null_job["id"] + '","state":"handed_off","routing":{"inbox":"/Symedia待归档","cd2_prefix":"/115"},"work_handoffs":null,"files":null}', null_job["id"]),
+        )
+    # Must not raise TypeError/OperationalError
+    assert store.find_handed_off_duplicate(
+        {"id": "other"}, routing_inbox="/Symedia待归档", relative="x.mkv", size=1234, cd2_prefix="/115"
+    ) is None
+
+    # D. FUSE OSError & empty /media mount -> Proof 1/2 MUST fail-open (ALLOW, never skip!)
+    fuse_bytes = b"fuse-flaky-bytes" * 40
+    fuse_target = _write_media(
+        cloud_media / "TvShows/国产剧/抖动剧 (2026) {tmdb-9103}/Season 1/抖动剧.2026.S01E01.2160p.WEB-DL.DV-HHWEB.mkv",
+        fuse_bytes,
+    )
+    _write_strm(
+        strm_root / "TvShows/国产剧/抖动剧 (2026) {tmdb-9103}/Season 1/抖动剧.2026.S01E01.2160p.WEB-DL.DV-HHWEB.strm",
+        str(fuse_target),
+        mtime=now - 3600,
+    )
+    inc_fuse = _write_media(
+        Path(config_c.local_root) / "电视剧/国产剧/抖动剧 (2026) {tmdb-9103}/Season 1/抖动剧.2026.S01E01.2160p.WEB-DL.DV-HHWEB.mkv",
+        fuse_bytes,
+    )
+    m_fuse = {"title": "抖动剧", "type": "电视剧", "category": "国产剧", "media_source": "themoviedb", "media_id": "9103"}
+    real_is_file = Path.is_file
+
+    def flaky_fuse(self):
+        if "抖动剧" in str(self) and "cloud_edge" in str(self):
+            raise OSError("Transport endpoint is not connected")
+        return real_is_file(self)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "is_file", flaky_fuse)
+        job_fuse = store.observe(
+            instance="SymediaBatchBridge", download_hash="b6" * 20, downloader="qbit",
+            title="抖动剧", history_id=1006, routing=config_c.routing(), cleanup_local=False,
+            media=m_fuse, handoff_layout="work",
+        )
+        cloud_f = FakeCloud()
+        host_f = FakeHost([strm_root], lambda _j: [{"local": str(inc_fuse), "history_id": 1006, "media": m_fuse}], origin_ts=now, cloud=cloud_f)
+        saved_f = _run_until_settled(modules.engine.Engine(store, config_c, host_f, cloud_f, Event()), store, job_fuse["id"])
+        assert saved_f["state"] == "handed_off", "FUSE OSError must fail-open for duplicate skip"
+
+    # E. cd2_prefix migration (/115/Symedia待归档 -> /Symedia待归档) still hits Proof 2 when library target alive
+    mig_bytes = b"prefix-migrated-bytes" * 45
+    lib_mig = _write_media(
+        cloud_media / "TvShows/国产剧/前缀迁移 (2026) {tmdb-9104}/Season 1/前缀迁移 - S01E02 - 重命名.mkv",
+        mig_bytes,
+    )
+    _write_strm(
+        strm_root / "TvShows/国产剧/前缀迁移 (2026) {tmdb-9104}/Season 1/前缀迁移 - S01E02 - 重命名.strm",
+        str(lib_mig),
+        mtime=now - 7200,
+    )
+    old_pref_routing = {**config_c.routing(), "cd2_prefix": "/115", "inbox": "/115/Symedia待归档"}
+    prior_mig = store.observe(
+        instance="SymediaBatchBridge", download_hash="b7" * 20, downloader="qbit",
+        title="前缀迁移", history_id=1007, routing=old_pref_routing, cleanup_local=False,
+        handoff_layout="work",
+    )
+    prior_mig.update(
+        state="handed_off",
+        handed_off_at=now - 7200,
+        work_handoffs=[{
+            "source": "/115/MP暂存/" + prior_mig["id"] + "/电视剧/国产剧/前缀迁移 (2026) {tmdb-9104}",
+            "destination": "/115/Symedia待归档/前缀迁移 (2026) {tmdb-9104}",
+            "prefix": "电视剧/国产剧/前缀迁移 (2026) {tmdb-9104}",
+            "id": "910401",
+            "tmdbid": "9104",
+            "phase": "arrived",
+            "files": [{
+                "relative": "Season 1/前缀迁移.2026.S01E02.2160p.WEB-DL.DV-HHWEB.mkv",
+                "size": len(mig_bytes),
+                "sha1": sha1(mig_bytes).hexdigest(),
+            }],
+            "cleanup": {"done": True},
+        }],
+        files=[{
+            "relative": "电视剧/国产剧/前缀迁移 (2026) {tmdb-9104}/Season 1/前缀迁移.2026.S01E02.2160p.WEB-DL.DV-HHWEB.mkv",
+            "size": len(mig_bytes),
+            "sha1": sha1(mig_bytes).hexdigest(),
+        }],
+    )
+    store.save(prior_mig)
+    new_pref_cfg = modules.domain.Config.parse({**cfg_clean, "cd2_prefix": "/", "inbox": "/Symedia待归档"})
+    inc_mig = _write_media(
+        Path(new_pref_cfg.local_root) / "电视剧/国产剧/前缀迁移 (2026) {tmdb-9104}/Season 1/前缀迁移.2026.S01E02.2160p.WEB-DL.DV-HHWEB.mkv",
+        mig_bytes,
+    )
+    m_mig = {"title": "前缀迁移", "type": "电视剧", "category": "国产剧", "media_source": "themoviedb", "media_id": "9104"}
+    job_mig = store.observe(
+        instance="SymediaBatchBridge", download_hash="b8" * 20, downloader="qbit",
+        title="前缀迁移", history_id=1008, routing=new_pref_cfg.routing(), cleanup_local=False,
+        media=m_mig, handoff_layout="work",
+    )
+    host_mig = FakeHost([strm_root], lambda _j: [{"local": str(inc_mig), "history_id": 1008, "media": m_mig}], origin_ts=now, cloud=FakeCloud())
+    modules.engine.Engine(store, new_pref_cfg, host_mig, host_mig.cloud, Event()).process(job_mig)
+    assert store.get(job_mig["id"])["state"] == "cancelled"
+    assert store.get(job_mig["id"])["superseded_by"][0]["match_basis"] == "handed_off_path_and_live_size"
+
+    # F. Checkpoint 2 SHA1 mismatch (same byte size, different content!) -> ALLOWED, while SHA1 match -> quarantined & cancelled
+    same_len_v1 = b"A" * 2048
+    same_len_v2 = b"B" * 2048
+    lib_ck2 = _write_media(
+        cloud_media / "TvShows/国产剧/校验二 (2026) {tmdb-9105}/Season 1/校验二 - S01E01 - 归档.mkv",
+        same_len_v1,
+    )
+    _write_strm(
+        strm_root / "TvShows/国产剧/校验二 (2026) {tmdb-9105}/Season 1/校验二 - S01E01 - 归档.strm",
+        str(lib_ck2),
+        mtime=now - 7200,
+    )
+    prior_ck2 = store.observe(
+        instance="SymediaBatchBridge", download_hash="b9" * 20, downloader="qbit",
+        title="校验二", history_id=1009, routing=config_c.routing(), cleanup_local=False,
+        handoff_layout="work",
+    )
+    prior_ck2.update(
+        state="handed_off",
+        handed_off_at=now - 7200,
+        work_handoffs=[{
+            "source": "/115/MP暂存/" + prior_ck2["id"] + "/电视剧/国产剧/校验二 (2026) {tmdb-9105}",
+            "destination": "/115/Symedia待归档/校验二 (2026) {tmdb-9105}",
+            "prefix": "电视剧/国产剧/校验二 (2026) {tmdb-9105}",
+            "id": "910501",
+            "tmdbid": "9105",
+            "phase": "arrived",
+            "files": [{
+                "relative": "Season 1/校验二.2026.S01E01.2160p.WEB-DL.DV-HHWEB.mkv",
+                "size": len(same_len_v1),
+                "sha1": sha1(same_len_v1).hexdigest(),
+            }],
+            "cleanup": {"done": True},
+        }],
+        files=[{
+            "relative": "电视剧/国产剧/校验二 (2026) {tmdb-9105}/Season 1/校验二.2026.S01E01.2160p.WEB-DL.DV-HHWEB.mkv",
+            "size": len(same_len_v1),
+            "sha1": sha1(same_len_v1).hexdigest(),
+        }],
+    )
+    store.save(prior_ck2)
+    # Direct Checkpoint 2 evaluation with SHA1 mismatch must allow; SHA1 match must block
+    inc_ck2_v2 = _write_media(
+        Path(config_c.local_root) / "电视剧/国产剧/校验二 (2026) {tmdb-9105}/Season 1/校验二.2026.S01E01.2160p.WEB-DL.DV-HHWEB.mkv",
+        same_len_v2,
+    )
+    m_ck2 = {"title": "校验二", "type": "电视剧", "category": "国产剧", "media_source": "themoviedb", "media_id": "9105"}
+    dec_diff_sha = modules.quality_gate.evaluate_candidates(
+        {"id": "job-ck2-diff", "routing": config_c.routing(), "media": m_ck2, "created": now},
+        [{"local": str(inc_ck2_v2), "media": m_ck2, "size": len(same_len_v2), "sha1": sha1(same_len_v2).hexdigest()}],
+        config_c, FakeHost([strm_root], lambda _j: [], origin_ts=now), store,
+    )
+    assert dec_diff_sha["mode"] == "allow", "Different SHA1 must NOT be skipped even with identical size/path"
+    dec_same_sha = modules.quality_gate.evaluate_candidates(
+        {"id": "job-ck2-same", "routing": config_c.routing(), "media": m_ck2, "created": now},
+        [{"local": str(inc_ck2_v2), "media": m_ck2, "size": len(same_len_v1), "sha1": sha1(same_len_v1).hexdigest()}],
+        config_c, FakeHost([strm_root], lambda _j: [], origin_ts=now), store,
+    )
+    assert dec_same_sha["mode"] == "full"
+    assert dec_same_sha["details"][0]["reason"] == "identical_library_duplicate"
+
+    # G. Tupei route isolation & accompanying subtitle pruning & size=0 fail-open
+    tupei_cfg = modules.domain.Config.parse({
+        **cfg_clean,
+        "local_root": str(tmp_path / "tupeitemp"),
+        "inbox": "/115/transfer/tupei",
+        "staging": "/MP暂存/涂佩",
+    })
+    inc_tupei = _write_media(
+        Path(tupei_cfg.local_root) / "电视剧/国产剧/前缀迁移 (2026) {tmdb-9104}/Season 1/前缀迁移.2026.S01E02.2160p.WEB-DL.DV-HHWEB.mkv",
+        mig_bytes,
+    )
+    dec_tupei = modules.quality_gate.evaluate_candidates(
+        {"id": "job-tupei", "routing": tupei_cfg.routing(), "route_name": "涂佩", "media": m_mig, "created": now},
+        [{"local": str(inc_tupei), "media": m_mig}],
+        tupei_cfg, FakeHost([strm_root], lambda _j: [], origin_ts=now), store,
+    )
+    assert dec_tupei["mode"] == "allow", "Tupei route must be isolated from main library duplicates"
+
+    # Duplicate episode + scoped subtitle in partial batch -> subtitle pruned alongside duplicate video
+    sub_dup_bytes = b"ep-dup-with-sub" * 70
+    lib_sub_ep = _write_media(
+        cloud_media / "TvShows/国产剧/字幕测试 (2026) {tmdb-9106}/Season 1/字幕测试.2026.S01E01.2160p.WEB-DL.DV-HHWEB.mkv",
+        sub_dup_bytes,
+    )
+    _write_strm(
+        strm_root / "TvShows/国产剧/字幕测试 (2026) {tmdb-9106}/Season 1/字幕测试.2026.S01E01.2160p.WEB-DL.DV-HHWEB.strm",
+        str(lib_sub_ep),
+        mtime=now - 3600,
+    )
+    inc_s_e1 = _write_media(
+        Path(config_c.local_root) / "电视剧/国产剧/字幕测试 (2026) {tmdb-9106}/Season 1/字幕测试.2026.S01E01.2160p.WEB-DL.DV-HHWEB.mkv",
+        sub_dup_bytes,
+    )
+    inc_s_sub1 = _write_media(
+        Path(config_c.local_root) / "电视剧/国产剧/字幕测试 (2026) {tmdb-9106}/Season 1/字幕测试.2026.S01E01.2160p.WEB-DL.DV-HHWEB.chs.srt",
+        b"1\n00:00:01,000 --> 00:00:02,000\nhi\n",
+    )
+    inc_s_e2 = _write_media(
+        Path(config_c.local_root) / "电视剧/国产剧/字幕测试 (2026) {tmdb-9106}/Season 1/字幕测试.2026.S01E02.2160p.WEB-DL.DV-HHWEB.mkv",
+        b"new-ep2-bytes" * 70,
+    )
+    m_sub = {"title": "字幕测试", "type": "电视剧", "category": "国产剧", "media_source": "themoviedb", "media_id": "9106"}
+    dec_sub = modules.quality_gate.evaluate_candidates(
+        {"id": "job-sub", "routing": config_c.routing(), "media": m_sub, "created": now},
+        [
+            {"local": str(inc_s_e1), "history_id": 1010, "media": {**m_sub, "seasons": "S01", "episodes": "E01"}},
+            {"local": str(inc_s_sub1), "history_id": 1010, "media": {**m_sub, "seasons": "S01", "episodes": "E01"}},
+            {"local": str(inc_s_e2), "history_id": 1011, "media": {**m_sub, "seasons": "S01", "episodes": "E02"}},
+        ],
+        config_c, FakeHost([strm_root], lambda _j: [], origin_ts=now), store,
+    )
+    assert dec_sub["mode"] == "partial"
+    assert dec_sub["excluded_locals"] == {str(inc_s_e1), str(inc_s_sub1)}
+
+    # size=0 boundary -> fail-open (ALLOWED)
+    zero_file = _write_media(
+        Path(config_c.local_root) / "电视剧/国产剧/字幕测试 (2026) {tmdb-9106}/Season 1/字幕测试.2026.S01E01.2160p.WEB-DL.DV-HHWEB.zero.mkv",
+        b"",
+    )
+    dec_zero = modules.quality_gate.evaluate_candidates(
+        {"id": "job-zero", "routing": config_c.routing(), "media": m_sub, "created": now},
+        [{"local": str(zero_file), "media": m_sub}],
+        config_c, FakeHost([strm_root], lambda _j: [], origin_ts=now), store,
+    )
+    assert dec_zero["mode"] == "allow"
+
+
+def test_t17_v218_true_spec_scoring_blocks_cokemv_downgrade_and_preserves_blacklist(modules, config_values, tmp_path, monkeypatch):
+    """Regression for Tulsa King S1/S2/S3 & anime VCB: true-spec scoring blocks 1080p downgrading 4K-COKEMV while keeping GeneralFilter blacklists at 1."""
+    import sys
+    import types
+    from enum import Enum
+
+    class FakeMediaType(Enum):
+        MOVIE = "电影"
+        TV = "电视剧"
+
+    fake_rules_mod = types.ModuleType("app.application.rules")
+    fake_rules_mod.RuleHelper = lambda: types.SimpleNamespace(get_rule_group_by_media=lambda media, group_names: list(group_names))
+    monkeypatch.setitem(sys.modules, "app.application.rules", fake_rules_mod)
+    monkeypatch.setattr(sys.modules["app.schemas.types"], "MediaType", FakeMediaType, raising=False)
+    monkeypatch.setattr(sys.modules["app.sdk.media"], "TorrentInfo", lambda **kw: types.SimpleNamespace(pri_order=0, **kw), raising=False)
+
+    config = modules.domain.Config.parse(config_values)
+    mp_host = modules.host.MPHost(config, chain=object(), extensions=(".mkv", ".strm"))
+
+    gf_blacklist = re.compile(
+        r"(?:[-@]|\[|【)(?:SubsPlease|VARYG|BHYS|DBD|COLLECTiVE|SRVFI|HDSPad|DepWeb|Up[\s._\-]*to[\s._\-]*21°?C)(?=$|[\s\[\](){}【】@]|\.(?:mkv|mp4|ts)\b)"
+        r"|(?<![A-Za-z0-9])(?:iPad|MiniBD|AV1|UPSCALE|720p|BDMV|BDISO|BD25|BD50)(?![A-Za-z0-9])",
+        re.IGNORECASE,
+    )
+    raw_disc_re = re.compile(r"原[盘盤]|(?<![A-Za-z0-9])(?:original|full)[\s._\-]+disc(?![A-Za-z0-9])", re.IGNORECASE)
+    disc_exempt_re = re.compile(r"(?<![A-Za-z0-9])(?:WEB[\s._/\-]*(?:DL|RIP)|REMUX|BDRIP|BRRIP|x26[45]|ENCODE)(?![A-Za-z0-9])", re.IGNORECASE)
+    official_re = re.compile(r"(?i)[-@](?:MWeb|ADWeb|HHWEB|CHDWEB|CHDBits|QHstudIo)(?![A-Za-z0-9])")
+
+    def realistic_filter(_groups, torrents, mediainfo=None):
+        for t in torrents:
+            title = t.title
+            if gf_blacklist.search(title):
+                continue
+            if raw_disc_re.search(title) and not disc_exempt_re.search(title):
+                continue
+            if "VCB-Studio" in title:
+                t.pri_order = 100
+                return [t]
+            if not official_re.search(title):
+                continue
+            if "Remux" in title and "1080p" in title:
+                t.pri_order = 47
+                return [t]
+            if ("2160p" in title or "UHD" in title) and "WEB-DL" in title and ("DV" in title or "DoVi" in title):
+                t.pri_order = 81
+                return [t]
+            if ("2160p" in title or "UHD" in title) and "WEB-DL" in title:
+                t.pri_order = 30
+                return [t]
+            if "1080p" in title and "WEB-DL" in title:
+                t.pri_order = 81 if getattr(mediainfo, "category", "") == "日番" else (14 if "DDP" in title else 13)
+                return [t]
+        return []
+
+    fake_sc = types.SimpleNamespace(filter_torrents=realistic_filter)
+    monkeypatch.setattr(mp_host, "_scoring_context", lambda: (fake_sc, ["欧美剧", "日番"]))
+
+    tv_ctx = {"type": "电视剧", "category": "欧美剧"}
+    anime_ctx = {"type": "电视剧", "category": "日番"}
+    # Tulsa King real files: S3 -COKEMV=30, S2 group-less=30, S1 -Symedia Remux=47, S3 incoming 1080p=14/13
+    assert mp_host.score_media_candidate("塔尔萨之王.2022.S03E02.2160p.Amazon Prime.WEB-DL.H.265.DDP 5.1-COKEMV.strm", tv_ctx) == 30
+    assert mp_host.score_media_candidate("塔尔萨之王.2022.S02E01.2160p.SDR.H.265.24fps.DDP.5.1.strm", tv_ctx) == 30
+    assert mp_host.score_media_candidate("塔尔萨之王.2022.S01E01.1080p.BluRay Remux.H.264.24fps.TrueHD 5.1-Symedia.strm", tv_ctx) == 47
+    assert mp_host.score_media_candidate("塔尔萨之王.2022.S03E02.1080p.Amazon Prime.WEB-DL.H.264.DDP 5.1-CHDWEB.mkv", tv_ctx) == 14
+    assert mp_host.score_media_candidate("塔尔萨之王.2022.S03E02.1080p.CATCHPLAY+.WEB-DL.H.264.AAC.2.0-MWeb.mkv", tv_ctx) == 13
+    # Blacklisted groups & trash tags (including sourceless -HDSPad hitting space-separated WEB-DL probe) MUST stay 1
+    assert mp_host.score_media_candidate("Show.2025.S01E01.2160p.H.265-HDSPad.strm", tv_ctx) == 1
+    assert mp_host.score_media_candidate("Show.2025.S01E01.2160p.WEB-DL.H.265-DepWeb.strm", tv_ctx) == 1
+    assert mp_host.score_media_candidate("Show.2025.S01E01.2160p.WEB-DL.H.265-Up to 21°C.strm", tv_ctx) == 1
+    assert mp_host.score_media_candidate("Show.2025.S01E01.1080p.iPad.H.264-COKEMV.strm", tv_ctx) == 1
+    assert mp_host.score_media_candidate("Show.2025.S01E01.720p.WEB-DL.H.264-COKEMV.strm", tv_ctx) == 1
+    # P1-1: Raw disc / Chinese 原盘 / Full Disc must NEVER be rescued by synthetic WEB-DL probe
+    assert mp_host.score_media_candidate("Movie.2024.2160p.蓝光原盘.strm", tv_ctx) == 1
+    assert mp_host.score_media_candidate("Movie.2024.2160p.原盘.strm", tv_ctx) == 1
+    assert mp_host.score_media_candidate("Movie.2024.2160p.Full.Disc.strm", tv_ctx) == 1
+    assert mp_host.score_media_candidate("Movie.2024.2160p.Original.Disc.strm", tv_ctx) == 1
+    # P1-2: Titles containing "Web", bare P2P "WEB" with DV/DDP, and UHD without 2160p resolve to true spec
+    assert mp_host.score_media_candidate("The.Web.2024.S01E01.2160p.H.265.DDP.5.1.strm", tv_ctx) == 30
+    assert mp_host.score_media_candidate("Cobweb.2023.S01E01.2160p.H.265.DDP.5.1.strm", tv_ctx) == 30
+    assert mp_host.score_media_candidate("Tulsa.King.2022.S02E01.2160p.AMZN.WEB.DV.H.265.DDP.5.1-NTb.strm", tv_ctx) == 81
+    assert mp_host.score_media_candidate("Tulsa.King.2022.S02E01.2160p.AMZN.WEB.DDP.5.1.H.265-FLUX.strm", tv_ctx) == 30
+    assert mp_host.score_media_candidate("Movie.2024.UHD.H.265.DDP.5.1.strm", tv_ctx) == 30
+    # Anime group-less 1080p must NOT forge VCB-Studio (stays 81 so genuine VCB 100 upgrades it)
+    assert mp_host.score_media_candidate("Frieren.2023.S01E01.1080p.WEB-DL.H.265.AAC.strm", anime_ctx) == 81
+    assert mp_host.score_media_candidate("Frieren.2023.S01E01.1080p.WEB-DL.H.265.AAC-SubsPlease.strm", anime_ctx) == 1
+    assert mp_host.score_media_candidate("Frieren.2023.S01E01.1080p.BluRay.x265.FLAC-VCB-Studio.strm", anime_ctx) == 100
+
+    # End-to-end quality_gate.evaluate_candidates: S3 1080p CHDWEB MUST be blocked against library 4K-COKEMV,
+    # while S3 4K DV QHstudIo upgrades it cleanly; and S1 4K SDR HHWEB MUST be blocked against library 1080p Remux-Symedia!
+    store = modules.store.Store(tmp_path / "data_t17")
+    strm_root = tmp_path / "strm_t17"
+    now = time.time()
+    _write_strm(
+        strm_root / "TvShows/欧美剧/塔尔萨之王 (2022) {tmdb-153312}/Season 3/塔尔萨之王.2022.S03E02.2160p.Amazon Prime.WEB-DL.H.265.DDP 5.1-COKEMV.strm",
+        "/remote/only/115/media/TvShows/s3e2.mkv",
+        mtime=now - 86400,
+    )
+    _write_strm(
+        strm_root / "TvShows/欧美剧/塔尔萨之王 (2022) {tmdb-153312}/Season 1/塔尔萨之王.2022.S01E01.1080p.BluRay Remux.H.264.24fps.TrueHD 5.1-Symedia.strm",
+        "/remote/only/115/media/TvShows/s1e1.mkv",
+        mtime=now - 86400,
+    )
+    inc_s3_1080 = _write_media(
+        Path(config.local_root) / "电视剧/欧美剧/塔尔萨之王 (2022) {tmdb-153312}/Season 3/塔尔萨之王.2022.S03E02.1080p.Amazon.WEB-DL.REPACK.H.264.DDP.5.1-CHDWEB.mkv",
+        b"s3e2-1080p" * 100,
+    )
+    inc_s3_dv = _write_media(
+        Path(config.local_root) / "电视剧/欧美剧/塔尔萨之王 (2022) {tmdb-153312}/Season 3/塔尔萨之王.2022.S03E02.2160p.Paramount+.WEB-DL.DV.HEVC-QHstudIo.mp4",
+        b"s3e2-4k-dv" * 100,
+    )
+    inc_s1_sdr4k = _write_media(
+        Path(config.local_root) / "电视剧/欧美剧/塔尔萨之王 (2022) {tmdb-153312}/Season 1/塔尔萨之王.2022.S01E01.2160p.Amazon.WEB-DL.HEVC.DDP.5.1-HHWEB.mkv",
+        b"s1e1-4k-sdr" * 100,
+    )
+    m_tk = {"title": "塔尔萨之王", "type": "电视剧", "category": "欧美剧", "media_source": "themoviedb", "media_id": "153312"}
+    host_eval = FakeHost([strm_root], lambda _j: [], origin_ts=now, score_fn=mp_host.score_media_candidate)
+
+    dec_block_1080 = modules.quality_gate.evaluate_candidates(
+        {"id": "job-s3-1080", "routing": config.routing(), "media": m_tk, "created": now},
+        [{"local": str(inc_s3_1080), "history_id": 2001, "media": {**m_tk, "seasons": "S03", "episodes": "E02"}}],
+        config, host_eval, store,
+    )
+    assert dec_block_1080["mode"] == "full"
+    assert dec_block_1080["details"][0]["reason"] == "lower_priority"
+    assert dec_block_1080["details"][0]["library_score"] == 30
+    assert dec_block_1080["details"][0]["incoming_score"] == 14
+
+    dec_allow_dv = modules.quality_gate.evaluate_candidates(
+        {"id": "job-s3-dv", "routing": config.routing(), "media": m_tk, "created": now},
+        [{"local": str(inc_s3_dv), "history_id": 2002, "media": {**m_tk, "seasons": "S03", "episodes": "E02"}}],
+        config, host_eval, store,
+    )
+    assert dec_allow_dv["mode"] == "allow"
+
+    dec_block_s1_sdr = modules.quality_gate.evaluate_candidates(
+        {"id": "job-s1-sdr", "routing": config.routing(), "media": m_tk, "created": now},
+        [{"local": str(inc_s1_sdr4k), "history_id": 2003, "media": {**m_tk, "seasons": "S01", "episodes": "E01"}}],
+        config, host_eval, store,
+    )
+    assert dec_block_s1_sdr["mode"] == "full"
+    assert dec_block_s1_sdr["details"][0]["reason"] == "lower_priority"
+    assert dec_block_s1_sdr["details"][0]["library_score"] == 47
+    assert dec_block_s1_sdr["details"][0]["incoming_score"] == 30
+
+
+
+
 
 

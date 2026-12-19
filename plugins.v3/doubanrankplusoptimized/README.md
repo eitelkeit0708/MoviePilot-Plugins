@@ -1,4 +1,4 @@
-# 豆瓣榜单订阅Plus优化版 2.4.6 (V3)
+# 豆瓣榜单订阅Plus优化版 2.4.7 (V3)
 
 V3-only port of `DoubanRankPlusOptimized` 1.0.11. Preserves the accepted V2
 workflow: RSS parsing/filtering, year/rating checks, movie wash with
@@ -48,7 +48,7 @@ No production deployment or network validation is performed here.
 
 - 新订阅仍由 MoviePilot 创建和执行。电影默认洗版，剧集默认分集洗版。
 - 按 MoviePilot 保存的创建者识别本插件已有订阅，并兼容纳管旧版“豆瓣榜单Plus优化版”署名历史订阅（含普通与洗版订阅的完结核验、到期清理与完结收尾），以及可选纳管空/无署名活跃洗版订阅（分身保持隔离，仅主实例以受控超管作用域处理无主行）。
-- 库内质量基线回填：建订前与巡检期依据本地 STRM 文件名（自动归一化非 Remux BluRay 的 H.265/H.264 编码标识及无动态范围标签的 4K UHD Remux HDR 标识，非官方规则回落 `pri-1`/`1`）调用 MP 原生规则组评估现有版本优先级，单调回填 `current_priority`/`episode_priority` 与 `note`；若媒体库已存在最高优先级完整且已完结版本则直接跳过冗余洗版建订。
+- 库内质量基线回填与完结跳过：建订前与巡检期依据本地 STRM 文件名（自动归一化非 Remux BluRay 的 H.265/H.264 编码标识及无动态范围标签的 4K UHD Remux HDR 标识；未直命规则时保留原文件名并以空格追加通用官组探针，使 MP 原生 `GeneralFilter` 黑名单组与 720p/劣质源继续判 `1`，而合规非白名单组与无组名老归档直接拿真实规格分、不扣减 `pri-1` 也不伪造 `VCB-Studio`）调用 MP 原生规则组评估现有版本优先级，单调回填 `current_priority`/`episode_priority` 与 `note`；建订前若媒体库已 100% 齐套且确认完结，达到最高优先级（100 分）或完结日期已超配置洗版期且全部集数均为合规画质（`> 1`）时直接跳过冗余洗版建订（缺季、缺集或含低清/黑名单源的老季仍照常建订补齐/洗版）。
 - 追更/完结双池智能路由：针对电视剧按分季物理池归属及完结态自动分流主库与追更池保存路径，避免已完结季度被二次投入追更池引发跨池重复。
 - 同名老片/老剧防错配护栏（`guard_tv_remake_mismatch`）：监听 `ChainEventType.ResourceSelection`，对电影与剧集启用三层防错配过滤（显式跨类型拦截、发布时间物理因果下限、副标题版本年份冲突过滤且自动豁免修复/重映/奖项/生卒年、以及锁定 `media_source=TMDB` 的无年份别名/副标题独立消歧），拦截同名老片/老剧串台而不误杀新片与老片洗版。
 - 同档制作组亲和：监听 `ChainEventType.ResourceSelection`，在不降低优先级也不丢失缺集覆盖的前提下，同档内优先保留本季已下载历史中的主流制作组，减少同季混组重下。

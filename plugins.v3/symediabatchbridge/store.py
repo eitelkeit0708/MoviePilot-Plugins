@@ -643,6 +643,139 @@ class Store:
                 "AND COALESCE(json_extract(body,'$.handed_off_at'), updated) >= ? "
                 "ORDER BY updated DESC LIMIT 50", (float(since_ts),))]
 
+    @staticmethod
+    def _canonical_cloud_path(path: str, cd2_prefix: str = "") -> str:
+        """Strip a route's cd2_prefix so /115/transfer/LYZ and /transfer/LYZ compare equal across migrations."""
+        norm = str(PurePosixPath(str(path or "").strip() or "/"))
+        if not path or not str(path).strip():
+            return ""
+        pref = str(cd2_prefix or "").strip().rstrip("/")
+        if pref and pref != "/":
+            pref_norm = str(PurePosixPath(pref))
+            if norm == pref_norm:
+                return "/"
+            if norm.startswith(pref_norm + "/"):
+                return norm[len(pref_norm):]
+        return norm
+
+    @database_operation
+    def find_handed_off_duplicate(
+        self,
+        job,
+        *,
+        routing_inbox: str,
+        relative: str,
+        size: int,
+        sha1: str = "",
+        work_destination: str = "",
+        unit_relative: str = "",
+        cd2_prefix: str = "",
+        since_ts: float | None = None,
+    ):
+        """Return the newest handed_off match (by handed_off_at DESC) for the exact Symedia inbox path + byte size."""
+        if not size or isinstance(size, bool) or int(size) <= 0:
+            return None
+        size_int = int(size)
+        size_token = str(size_int)
+        sha1_norm = str(sha1 or "").strip().casefold()
+        job_id = str((job or {}).get("id") or "")
+        canon_work_dest = self._canonical_cloud_path(work_destination, cd2_prefix) if work_destination else ""
+        canon_inbox = self._canonical_cloud_path(routing_inbox, cd2_prefix) if routing_inbox else ""
+        work_name = PurePosixPath(canon_work_dest).name if canon_work_dest else ""
+        clauses = []
+        params = [job_id, size_token]
+        if since_ts is not None:
+            since_clause = "AND COALESCE(json_extract(body,'$.handed_off_at'), updated) >= ? "
+            params.append(float(since_ts))
+        else:
+            since_clause = ""
+        if canon_work_dest and unit_relative and work_name:
+            # Match either exact destination or suffix "/<work_name>" to bridge /115 <-> / cd2_prefix migrations;
+            # strict canonical path equality is enforced in Python below.
+            clauses.append(
+                "(json_type(body,'$.work_handoffs')='array' AND EXISTS ("
+                "SELECT 1 FROM json_each(body,'$.work_handoffs') u "
+                "WHERE u.type='object' AND json_type(u.value,'$.files')='array' "
+                "AND (json_extract(u.value,'$.destination')=? OR json_extract(u.value,'$.destination')=? "
+                "     OR json_extract(u.value,'$.destination') LIKE ? ESCAPE '\\') "
+                "AND EXISTS (SELECT 1 FROM json_each(u.value,'$.files') uf "
+                "  WHERE uf.type='object' AND json_extract(uf.value,'$.relative')=? "
+                "  AND CAST(json_extract(uf.value,'$.size') AS INTEGER)=?)))"
+            )
+            esc_suffix = canon_work_dest.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            params.extend([work_destination, canon_work_dest, "%" + esc_suffix, unit_relative, size_int])
+        if canon_inbox and relative:
+            clauses.append(
+                "(json_type(body,'$.files')='array' AND EXISTS ("
+                "SELECT 1 FROM json_each(body,'$.files') f "
+                "WHERE f.type='object' AND json_extract(f.value,'$.relative')=? "
+                "AND CAST(json_extract(f.value,'$.size') AS INTEGER)=?))"
+            )
+            params.extend([relative, size_int])
+        if not clauses:
+            return None
+        sql = (
+            "SELECT body FROM batches WHERE state='handed_off' AND id!=? "
+            "AND instr(body, ?) > 0 "
+            + since_clause
+            + "AND (" + " OR ".join(clauses) + ") "
+            "ORDER BY COALESCE(json_extract(body,'$.handed_off_at'), updated) DESC, id DESC LIMIT 10"
+        )
+        with self.connect() as db:
+            rows = db.execute(sql, tuple(params)).fetchall()
+        for raw, in rows:
+            other = json.loads(raw)
+            other_routing = other.get("routing") or {}
+            other_prefix = str(other_routing.get("cd2_prefix") or "")
+            other_ts = float(other.get("handed_off_at") or other.get("updated") or 0)
+            if canon_work_dest and unit_relative:
+                for idx, unit in enumerate(other.get("work_handoffs") or ()):
+                    if not isinstance(unit, dict):
+                        continue
+                    if self._canonical_cloud_path(str(unit.get("destination") or ""), other_prefix) != canon_work_dest:
+                        continue
+                    for ufile in (unit.get("files") or ()):
+                        if not isinstance(ufile, dict):
+                            continue
+                        if ufile.get("relative") != unit_relative or int(ufile.get("size") or 0) != size_int:
+                            continue
+                        other_sha = str(ufile.get("sha1") or "").strip().casefold()
+                        if sha1_norm and other_sha and sha1_norm != other_sha:
+                            continue
+                        return {
+                            "batch": other["id"],
+                            "handed_off_at": other_ts,
+                            "relative": unit_relative,
+                            "destination": canon_work_dest,
+                            "sha1": other_sha,
+                            "layout": "work",
+                            "cleanup_done": bool((unit.get("cleanup") or {}).get("done")),
+                            "released": self.work_release_valid(other, unit, idx),
+                        }
+            if canon_inbox and relative:
+                other_inbox = self._canonical_cloud_path(str(other_routing.get("inbox") or ""), other_prefix)
+                if other_inbox != canon_inbox:
+                    continue
+                for entry in (other.get("files") or ()):
+                    if not isinstance(entry, dict):
+                        continue
+                    if entry.get("relative") != relative or int(entry.get("size") or 0) != size_int:
+                        continue
+                    other_sha = str(entry.get("sha1") or "").strip().casefold()
+                    if sha1_norm and other_sha and sha1_norm != other_sha:
+                        continue
+                    return {
+                        "batch": other["id"],
+                        "handed_off_at": other_ts,
+                        "relative": relative,
+                        "destination": self._canonical_cloud_path(str(other.get("destination") or ""), other_prefix),
+                        "sha1": other_sha,
+                        "layout": "legacy",
+                        "cleanup_done": bool((other.get("inbox_cleanup") or {}).get("done")),
+                        "released": False,
+                    }
+        return None
+
     @database_operation
     def notice_counts(self, batch):
         with self.connect() as db:

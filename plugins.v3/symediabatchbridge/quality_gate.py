@@ -5,18 +5,22 @@ import math
 import os
 from pathlib import Path, PurePosixPath
 import re
+import stat
 import subprocess
 import time
 
 from . import subtitle_scope
-from .domain import check_stop
+from .domain import check_stop, child_path
 from .media import work_identity
 from .ownership import SUBTITLES
 
 DEFAULT_STRM_ROOTS = ("/vol2/1000/strm/115/media",)
 _MAX_EPISODE_SPAN = 200
 _RECENT_HANDOFF_WINDOW_SECONDS = 7200
+_RECENT_DUPLICATE_SYNC_WINDOW_SECONDS = 600
 _EQUAL_TIER_TIMESTAMP_TOLERANCE = 5.0
+_DUP_SEP_RE = re.compile(r"[.\s_\-]+")
+_WORK_TMDB_MARKER_RE = re.compile(r"\{tmdb(?:id)?[-=]([1-9][0-9]*)\}", re.IGNORECASE)
 _FFPROBE_TIMEOUT_SECONDS = 10.0
 _PROBED_DURATION_CACHE_MAX = 256
 _TV_REF_MIN_SECONDS = 720.0
@@ -87,69 +91,15 @@ DYNAMIC_RANGE_RE = re.compile(
 )
 _H265_RE = re.compile(r"(?<![A-Za-z0-9])(?:H\.?265|HEVC)(?![A-Za-z0-9])", re.IGNORECASE)
 _H264_RE = re.compile(r"(?<![A-Za-z0-9])(?:H\.?264|AVC)(?![A-Za-z0-9])", re.IGNORECASE)
+WEB_SOURCE_RE = re.compile(r"(?<![A-Za-z0-9])WEB[\s._/\-]*(?:DL|RIP)(?![A-Za-z0-9])", re.IGNORECASE)
 KNOWN_SOURCE_RE = re.compile(
-    r"(?<![A-Za-z0-9])(?:WEB|HDTV|BLU-?RAY|BDRIP|BRRIP|REMUX|DVD(?:RIP)?|HDRIP|CAM|TS|TC|SCR|MINIBD)(?![A-Za-z0-9])",
+    r"(?:(?<![A-Za-z0-9])(?:WEB[\s._/\-]*(?:DL|RIP)|HDTV|BLU-?RAY|BDRIP|BRRIP|REMUX|BDMV|BD[\s._\-]*ISO|UHD[\s._\-]*ISO|BD(?:25|50|66|100)|ISO|DVD(?:RIP)?|HDRIP|CAM|TS|TC|SCR|MINIBD|(?:original|full)[\s._\-]+disc)(?![A-Za-z0-9])|原[盘盤])",
     re.IGNORECASE,
 )
-HD_RES_RE = re.compile(r"(?<![A-Za-z0-9])(?:2160p|1080[pi]|4k)(?![A-Za-z0-9])", re.IGNORECASE)
-GROUP_TRAILING_RE = re.compile(r"(?<!WEB)[-@]([A-Za-z0-9][A-Za-z0-9_&+]{1,31})$", re.IGNORECASE)
-_GROUP_TAIL_COMPOUND_RE = re.compile(
-    r"[-@]([A-Za-z0-9][A-Za-z0-9_&+]{1,31})(?:([-.])([A-Za-z0-9][A-Za-z0-9_&+]{0,31}))?$",
-    re.IGNORECASE,
-)
-_EPISODE_TOKEN_RE = re.compile(r"^(?:S\d{1,3})?E\d{1,4}$", re.IGNORECASE)
-NON_GROUP_TOKENS = {
-    "H264", "H265", "X264", "X265", "HEVC", "AVC", "AV1", "VP9",
-    "10BIT", "8BIT", "12BIT", "BIT",
-    "480P", "576P", "720P", "1080P", "1080I", "2160P", "4K", "UHD",
-    "HDR", "HDR10", "HDR10+", "HDR10PLUS", "PLUS", "DOVI", "DV", "SDR", "HLG", "VIVID",
-    "ATMOS", "TRUEHD", "DDP", "DDP+", "DDP5", "DD", "DD+", "DD5", "AC3", "EAC3",
-    "AAC", "FLAC", "DTS", "MA", "HD", "ES", "HR", "EX", "LPCM", "PCM", "OPUS", "MP3",
-    "BLURAY", "BLU", "REMUX", "WEBDL", "WEBRIP", "WEB", "HDTV", "DVDRIP", "RIP",
-    "HQ", "EDR", "FPS", "24FPS", "25FPS", "30FPS", "50FPS", "60FPS", "120FPS",
-    "NF", "AMZN", "DSNP", "PROPER", "REPACK", "INTERNAL", "EXTENDED", "UNRATED", "IMAX",
-    "SUB", "MULTI", "DUAL", "AUDIO", "2AUDIO", "3AUDIO",
-    "CHS", "CHT", "SC", "TC", "MP4", "MKV", "STRM", "DL", "RAY", "264", "265",
-}
+HD_RES_RE = re.compile(r"(?<![A-Za-z0-9])(?:2160p|1080[pi]|4k|uhd)(?![A-Za-z0-9])", re.IGNORECASE)
 
 
-def _is_non_group_token(token: str) -> bool:
-    upper = str(token or "").strip().upper()
-    return (
-        not upper
-        or upper in NON_GROUP_TOKENS
-        or upper.isdigit()
-        or bool(_EPISODE_TOKEN_RE.fullmatch(upper))
-    )
-
-
-def has_explicit_release_group(norm_stem: str) -> bool:
-    """Return True when the filename already carries a real release group tag."""
-    tail_match = _GROUP_TAIL_COMPOUND_RE.search(norm_stem)
-    if tail_match:
-        p1, sep, p2 = tail_match.group(1), tail_match.group(2), tail_match.group(3)
-        if sep is None:
-            if not _is_non_group_token(p1):
-                return True
-        elif sep == "-":
-            if not _is_non_group_token(p1) or not _is_non_group_token(p2):
-                return True
-        else:
-            if not _is_non_group_token(p1):
-                return True
-    try:
-        from app.sdk.media import MetaInfo
-
-        team = str(getattr(MetaInfo(norm_stem), "resource_team", None) or "").strip()
-        if team and not _is_non_group_token(team):
-            return True
-    except Exception:
-        pass
-    return False
-
-
-def normalize_media_stem_for_rules(filename: str) -> str:
-    """Normalize .strm/video filenames so MP V3 rules score library & incoming media identically."""
+def _strip_media_extensions(filename: str) -> str:
     stem = Path(str(filename or "")).name
     if stem.lower().endswith(".strm"):
         stem = stem[:-5]
@@ -158,6 +108,54 @@ def normalize_media_stem_for_rules(filename: str) -> str:
         if suffix != ".strm" and lowered.endswith(suffix):
             stem = stem[:-len(suffix)]
             break
+    return stem
+
+
+def _normalize_duplicate_stem(filename: str) -> str:
+    """Normalize punctuation/space differences (e.g. DDP.5.1 vs DDP 5.1) without rewriting codec tags."""
+    stem = _strip_media_extensions(filename)
+    return _DUP_SEP_RE.sub(".", stem).strip(".").casefold()
+
+
+def _work_handoff_parts(relative: str, inbox: str) -> tuple[str, str]:
+    """Return (work_destination, unit_relative) matching workhandoff.plan() for Symedia src dedup."""
+    parts = PurePosixPath(str(relative or "").replace("\\", "/")).parts
+    matches = [i for i, part in enumerate(parts[:-1]) if _WORK_TMDB_MARKER_RE.search(part)]
+    if len(matches) != 1:
+        return "", ""
+    idx = matches[0]
+    work_name = parts[idx]
+    unit_rel = "/".join(parts[idx + 1:])
+    if not (inbox and work_name and unit_rel):
+        return "", ""
+    try:
+        return child_path(inbox, work_name), unit_rel
+    except Exception:
+        return "", ""
+
+
+def _candidate_local_size(candidate: dict, existing_entry: dict | None) -> int | None:
+    for raw in (
+        candidate.get("size"),
+        (existing_entry or {}).get("size"),
+        (candidate.get("accepted_signature") or (None,))[0],
+        (candidate.get("inventory_signature") or (None,))[0],
+    ):
+        if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
+            return raw
+    local = candidate.get("local")
+    if not local:
+        return None
+    try:
+        st = Path(local).stat()
+    except OSError:
+        return None
+    return int(st.st_size) if stat.S_ISREG(st.st_mode) and st.st_size > 0 else None
+
+
+def normalize_media_stem_for_rules(filename: str) -> str:
+    """Normalize .strm/video filenames so MP V3 rules score library & incoming media identically."""
+    stem = _strip_media_extensions(filename)
     if BLURAY_RE.search(stem) and not REMUX_RE.search(stem):
         stem = _H265_RE.sub("x265", stem)
         stem = _H264_RE.sub("x264", stem)
@@ -321,16 +319,18 @@ def locate_scoped_work_dirs(roots, media_source: str, media_id: str, *, tupei: b
     return matched
 
 
-def strm_target_alive(strm_path: Path) -> bool:
-    """Verify the .strm target exists when its CloudNAS/media mount root is mounted locally.
+def _inspect_strm_target(strm_path: Path) -> tuple[bool, int | None]:
+    """Return (alive, verified_positive_byte_size_or_None) for a .strm target.
 
-    Conservatively returns True on transient FUSE/mount errors or an unmounted empty
-    mountpoint directory so CD2 hiccups never allow downgrade overwrites.
+    Uses target_path.is_file() for liveness compatibility and stat() for positive size.
+    Anti-downgrade fails closed (alive=True) on transient FUSE/mount errors or unmounted
+    empty mountpoint directories; duplicate-skip fails open (size=None) unless stat()
+    positively confirms a regular file with positive byte size.
     """
     try:
         text = strm_path.read_text(encoding="utf-8", errors="ignore")
     except OSError:
-        return False
+        return False, None
     target = ""
     for line in text.splitlines():
         line = line.strip()
@@ -338,22 +338,42 @@ def strm_target_alive(strm_path: Path) -> bool:
             target = line
             break
     if not target:
-        return False
+        return False, None
     norm = target.replace("\\", "/")
     if "://" in norm:
-        return True
+        return True, None
+    target_path = Path(target)
     if "/media/" in norm:
         mount_media_root = Path(norm.rsplit("/media/", 1)[0] + "/media")
         try:
             if not mount_media_root.is_dir():
-                return True
+                return True, None
             with os.scandir(mount_media_root) as it:
                 if next(it, None) is None:
-                    return True
-            return Path(target).is_file()
+                    return True, None
+            if not target_path.is_file():
+                return False, None
+            st = target_path.stat()
+            return True, (int(st.st_size) if stat.S_ISREG(st.st_mode) and st.st_size > 0 else None)
         except OSError:
-            return True
-    return True
+            return True, None
+    try:
+        if target_path.is_file():
+            st = target_path.stat()
+            if stat.S_ISREG(st.st_mode) and st.st_size > 0:
+                return True, int(st.st_size)
+    except OSError:
+        pass
+    return True, None
+
+
+def strm_target_alive(strm_path: Path) -> bool:
+    """Verify the .strm target exists when its CloudNAS/media mount root is mounted locally.
+
+    Conservatively returns True on transient FUSE/mount errors or an unmounted empty
+    mountpoint directory so CD2 hiccups never allow downgrade overwrites.
+    """
+    return _inspect_strm_target(strm_path)[0]
 
 
 def _is_ignored_path(parts, stem: str) -> bool:
@@ -699,8 +719,14 @@ def _resolve_transfer_context(host, history_id, cache: dict) -> dict:
     return ctx
 
 
-def _collect_work_dir_baselines(work_dir: Path, mtype: str, scorer, default_ctx: dict, roots=()) -> dict[tuple[int | None, int], list[tuple[int, float, str]]]:
-    """Return unit -> list of (score, mtime, strm_name) for alive .strm files in work_dir."""
+def _collect_work_dir_inventory(
+    work_dir: Path,
+    mtype: str,
+    scorer,
+    default_ctx: dict,
+    roots=(),
+) -> tuple[dict[tuple[int | None, int], list[tuple[int, float, str]]], dict[tuple[int | None, int], list[dict]]]:
+    """Single rglob pass returning (score_baselines, exact_file_entries_by_unit)."""
     cat = _category_from_work_dir(work_dir, roots=roots)
     ctx = {**default_ctx}
     if not ctx.get("category") and cat:
@@ -708,10 +734,11 @@ def _collect_work_dir_baselines(work_dir: Path, mtype: str, scorer, default_ctx:
     if mtype:
         ctx["type"] = mtype
     units = {}
+    exact_units = {}
     try:
         strms = sorted(work_dir.rglob("*.strm"))
     except OSError:
-        return units
+        return units, exact_units
     for strm in strms:
         try:
             rel_parts = strm.relative_to(work_dir).parts[:-1]
@@ -719,7 +746,8 @@ def _collect_work_dir_baselines(work_dir: Path, mtype: str, scorer, default_ctx:
             continue
         if _is_ignored_path(rel_parts, strm.stem):
             continue
-        if not strm_target_alive(strm):
+        alive, target_size = _inspect_strm_target(strm)
+        if not alive:
             continue
         try:
             mtime = float(strm.stat().st_mtime)
@@ -754,12 +782,27 @@ def _collect_work_dir_baselines(work_dir: Path, mtype: str, scorer, default_ctx:
             if not pairs:
                 continue
             unit_keys = pairs
-        score = scorer(strm.name, ctx)
-        if not isinstance(score, int) or score <= 0:
-            continue
-        record = (score, mtime, strm.name)
-        for uk in unit_keys:
-            units.setdefault(uk, []).append(record)
+        if target_size is not None and target_size > 0:
+            exact_rec = {
+                "name": strm.name,
+                "dup_stem": _normalize_duplicate_stem(strm.name),
+                "size": target_size,
+                "mtime": mtime,
+            }
+            for uk in unit_keys:
+                exact_units.setdefault(uk, []).append(exact_rec)
+        if callable(scorer):
+            score = scorer(strm.name, ctx)
+            if isinstance(score, int) and score > 0:
+                record = (score, mtime, strm.name)
+                for uk in unit_keys:
+                    units.setdefault(uk, []).append(record)
+    return units, exact_units
+
+
+def _collect_work_dir_baselines(work_dir: Path, mtype: str, scorer, default_ctx: dict, roots=()) -> dict[tuple[int | None, int], list[tuple[int, float, str]]]:
+    """Return unit -> list of (score, mtime, strm_name) for alive .strm files in work_dir."""
+    units, _ = _collect_work_dir_inventory(work_dir, mtype, scorer, default_ctx, roots=roots)
     return units
 
 
@@ -869,7 +912,7 @@ def evaluate_candidates(job, candidates, config, host, store, *, defer_locals=()
             work_dir_cache[wkey] = locate_scoped_work_dirs(roots, media_source, media_id, tupei=tupei, mtype=mtype)
         return work_dir_cache[wkey]
 
-    def _collect_baselines(media_source: str, media_id: str, mtype: str, merged_media: dict) -> dict:
+    def _collect_baselines_and_exact(media_source: str, media_id: str, mtype: str, merged_media: dict) -> tuple[dict, dict]:
         work_dirs = _get_work_dirs(media_source, media_id, mtype)
         if not merged_media.get("category") and not merged_media.get("media_category_id"):
             for work_dir in work_dirs:
@@ -878,28 +921,158 @@ def evaluate_candidates(job, candidates, config, host, store, *, defer_locals=()
                     merged_media["category"] = work_cat
                     break
         baseline_map = {}
+        exact_map = {}
         for work_dir in work_dirs:
             cache_key = (work_dir, mtype, merged_media.get("category") or "", merged_media.get("media_category_id") or "")
             if cache_key not in dir_cache:
-                dir_cache[cache_key] = _collect_work_dir_baselines(work_dir, mtype, scorer, merged_media, roots=roots)
-            for uk, rows in dir_cache[cache_key].items():
+                dir_cache[cache_key] = _collect_work_dir_inventory(work_dir, mtype, scorer if can_score else None, merged_media, roots=roots)
+            dir_scores, dir_exact = dir_cache[cache_key]
+            for uk, rows in dir_scores.items():
                 baseline_map.setdefault(uk, []).extend(rows)
-        recent_key = (
-            _canonical_source(media_source),
-            str(media_id),
-            mtype,
-            tupei,
-            merged_media.get("category") or "",
-            merged_media.get("media_category_id") or "",
-        )
-        if recent_key not in recent_cache:
-            recent_cache[recent_key] = _collect_recent_handoff_baselines(
-                store, job, tupei=tupei, mtype=mtype, media_source=media_source,
-                media_id=media_id, scorer=scorer, default_ctx=merged_media,
+            for uk, rows in dir_exact.items():
+                exact_map.setdefault(uk, []).extend(rows)
+        if can_score:
+            recent_key = (
+                _canonical_source(media_source),
+                str(media_id),
+                mtype,
+                tupei,
+                merged_media.get("category") or "",
+                merged_media.get("media_category_id") or "",
             )
-        for uk, rows in recent_cache[recent_key].items():
-            baseline_map.setdefault(uk, []).extend(rows)
-        return baseline_map
+            if recent_key not in recent_cache:
+                recent_cache[recent_key] = _collect_recent_handoff_baselines(
+                    store, job, tupei=tupei, mtype=mtype, media_source=media_source,
+                    media_id=media_id, scorer=scorer, default_ctx=merged_media,
+                )
+            for uk, rows in recent_cache[recent_key].items():
+                baseline_map.setdefault(uk, []).extend(rows)
+        return baseline_map, exact_map
+
+    def _collect_baselines(media_source: str, media_id: str, mtype: str, merged_media: dict) -> dict:
+        return _collect_baselines_and_exact(media_source, media_id, mtype, merged_media)[0]
+
+    job_routing = (job or {}).get("routing") or {}
+    cfg_routing = {}
+    if hasattr(config, "routing"):
+        try:
+            cfg_routing = config.routing() or {}
+        except Exception:
+            cfg_routing = {}
+    routing_inbox = str(job_routing.get("inbox") or cfg_routing.get("inbox") or getattr(config, "inbox", "") or "")
+    routing_cd2_prefix = str(job_routing.get("cd2_prefix") or cfg_routing.get("cd2_prefix") or "")
+    cleanup_inbox_enabled = bool(getattr(config, "cleanup_inbox", False))
+    find_dup_fn = getattr(store, "find_handed_off_duplicate", None)
+
+    def _match_identical_library_duplicate(
+        *,
+        candidate: dict,
+        existing_entry: dict | None,
+        relative: str,
+        unit_keys: tuple[tuple[int | None, int], ...],
+        exact_map: dict,
+        incoming_score: int | None,
+        baseline_map: dict,
+    ) -> dict | None:
+        """Detect byte-identical re-deliveries of files already alive in the media library (or mid-sync in Symedia)."""
+        cand_size = _candidate_local_size(candidate, existing_entry)
+        if not cand_size or cand_size <= 0:
+            return None
+        strictly_higher_upgrade = False
+        if incoming_score is not None:
+            for uk in unit_keys:
+                if baseline_map.get(uk):
+                    best_score = max(item[0] for item in baseline_map[uk])
+                    if incoming_score > best_score:
+                        strictly_higher_upgrade = True
+                        break
+
+        local_name = Path(candidate["local"]).name
+        incoming_dup_stem = _normalize_duplicate_stem(local_name)
+        incoming_sha1 = str(candidate.get("sha1") or (existing_entry or {}).get("sha1") or "").strip().casefold()
+
+        # Proof 1: Every unit has an alive library .strm whose CloudNAS target stat() matches
+        # exact byte size AND normalized release stem (tolerates Symedia DDP.5.1 -> DDP 5.1 spacing).
+        if not strictly_higher_upgrade and incoming_dup_stem and all(
+            any(rec["size"] == cand_size and rec["dup_stem"] == incoming_dup_stem for rec in exact_map.get(uk, ()))
+            for uk in unit_keys
+        ):
+            first_match = next(
+                rec for rec in exact_map[unit_keys[0]]
+                if rec["size"] == cand_size and rec["dup_stem"] == incoming_dup_stem
+            )
+            return {
+                "size": cand_size,
+                "library_file": first_match["name"],
+                "library_ts": first_match["mtime"],
+                "match_basis": "live_strm_stem_and_size",
+            }
+
+        # Proof 2 & 3: Query handed_off history by exact Symedia inbox subpath + byte size (+ sha1 if present).
+        # Note: Proof 2 intentionally bypasses `strictly_higher_upgrade` because Symedia destination renames may
+        # strip quality tokens (e.g. DV), making the archived .strm score artificially lower than the identical
+        # incoming file we already handed off; re-delivering the same inbox subpath would deadlock Symedia anyway.
+        if not callable(find_dup_fn):
+            return None
+        work_dest, unit_rel = _work_handoff_parts(relative, routing_inbox)
+        if not ((work_dest and unit_rel) or (routing_inbox and relative)):
+            return None
+        all_units_same_size_alive = all(
+            any(rec["size"] == cand_size for rec in exact_map.get(uk, ()))
+            for uk in unit_keys
+        )
+        now = time.time()
+        # Fast path for brand-new episodes (99% of checks): Proof 2 cannot match when library has no
+        # matching-size target, so bound the SQLite lookup to Proof 3's short sync/inbox window (< 2 ms).
+        max_proof3_window = _RECENT_HANDOFF_WINDOW_SECONDS if cleanup_inbox_enabled else _RECENT_DUPLICATE_SYNC_WINDOW_SECONDS
+        query_since = None if all_units_same_size_alive else (now - max_proof3_window)
+        prior = None
+        try:
+            prior = find_dup_fn(
+                job,
+                routing_inbox=routing_inbox,
+                relative=relative,
+                size=cand_size,
+                sha1=incoming_sha1,
+                work_destination=work_dest,
+                unit_relative=unit_rel,
+                cd2_prefix=routing_cd2_prefix,
+                since_ts=query_since,
+            )
+        except Exception:
+            prior = None
+        if not isinstance(prior, dict):
+            return None
+        if all_units_same_size_alive:
+            first_match = next(rec for rec in exact_map[unit_keys[0]] if rec["size"] == cand_size)
+            return {
+                "size": cand_size,
+                "library_file": first_match["name"],
+                "library_ts": first_match["mtime"],
+                "prior_batch": prior.get("batch", ""),
+                "match_basis": "handed_off_path_and_live_size",
+            }
+        prior_ts = float(prior.get("handed_off_at") or 0)
+        if prior_ts <= 0:
+            return None
+        age = now - prior_ts
+        in_sync_lag = age <= _RECENT_DUPLICATE_SYNC_WINDOW_SECONDS
+        in_unconsumed_work_inbox = (
+            cleanup_inbox_enabled
+            and prior.get("layout") == "work"
+            and not prior.get("cleanup_done")
+            and not prior.get("released")
+            and age <= _RECENT_HANDOFF_WINDOW_SECONDS
+        )
+        if in_sync_lag or in_unconsumed_work_inbox:
+            return {
+                "size": cand_size,
+                "library_file": Path(str(prior.get("relative") or local_name)).name,
+                "library_ts": prior_ts,
+                "prior_batch": prior.get("batch", ""),
+                "match_basis": "recent_handed_off_exact_path",
+            }
+        return None
 
     video_items = []
     subtitle_items = []
@@ -976,53 +1149,78 @@ def evaluate_candidates(job, candidates, config, host, store, *, defer_locals=()
             superseded_videos.append((candidate, detail))
             continue
 
-        if not can_score or not (media_source and media_id):
+        if not (media_source and media_id):
             kept_videos.append(candidate)
             continue
 
-        baseline_map = _collect_baselines(media_source, media_id, mtype, merged_media)
-        if not all(uk in baseline_map and baseline_map[uk] for uk in unit_keys):
-            kept_videos.append(candidate)
+        baseline_map, exact_map = _collect_baselines_and_exact(media_source, media_id, mtype, merged_media)
+        incoming_score = None
+        if can_score and any(baseline_map.get(uk) for uk in unit_keys):
+            scores = [s for s in (scorer(name, merged_media) for name in name_candidates) if isinstance(s, int) and s > 0]
+            if scores:
+                incoming_score = max(scores)
+
+        if can_score and incoming_score is not None and all(uk in baseline_map and baseline_map[uk] for uk in unit_keys):
+            unit_decisions = []
+            all_superseded = True
+            for uk in unit_keys:
+                best_score, best_ts, best_label = max(baseline_map[uk], key=lambda item: (item[0], item[1]))
+                if incoming_score < best_score:
+                    unit_decisions.append(("lower_priority", best_score, best_ts, best_label, uk))
+                elif incoming_score == best_score and origin_ts + _EQUAL_TIER_TIMESTAMP_TOLERANCE < best_ts:
+                    unit_decisions.append(("stale_equal_priority", best_score, best_ts, best_label, uk))
+                else:
+                    all_superseded = False
+                    break
+
+            if all_superseded and unit_decisions:
+                reason, best_score, best_ts, best_label, _ = unit_decisions[0]
+                detail = {
+                    "local": local,
+                    "relative": relative,
+                    "media_source": _canonical_source(media_source),
+                    "media_id": str(media_id),
+                    "type": mtype,
+                    "incoming_score": incoming_score,
+                    "library_score": best_score,
+                    "origin_ts": origin_ts,
+                    "library_ts": best_ts,
+                    "library_file": best_label,
+                    "reason": reason,
+                }
+                details.append(detail)
+                superseded_videos.append((candidate, detail))
+                continue
+
+        dup_match = _match_identical_library_duplicate(
+            candidate=candidate,
+            existing_entry=existing_by_local.get(local),
+            relative=relative,
+            unit_keys=unit_keys,
+            exact_map=exact_map,
+            incoming_score=incoming_score,
+            baseline_map=baseline_map,
+        )
+        if dup_match is not None:
+            detail = {
+                "local": local,
+                "relative": relative,
+                "media_source": _canonical_source(media_source),
+                "media_id": str(media_id),
+                "type": mtype,
+                "size": dup_match["size"],
+                "library_file": dup_match["library_file"],
+                "library_ts": dup_match["library_ts"],
+                "match_basis": dup_match["match_basis"],
+                "reason": "identical_library_duplicate",
+            }
+            if dup_match.get("prior_batch"):
+                detail["prior_batch"] = dup_match["prior_batch"]
+            details.append(detail)
+            superseded_videos.append((candidate, detail))
             continue
 
-        scores = [s for s in (scorer(name, merged_media) for name in name_candidates) if isinstance(s, int) and s > 0]
-        if not scores:
-            kept_videos.append(candidate)
-            continue
-        incoming_score = max(scores)
-
-        unit_decisions = []
-        all_superseded = True
-        for uk in unit_keys:
-            best_score, best_ts, best_label = max(baseline_map[uk], key=lambda item: (item[0], item[1]))
-            if incoming_score < best_score:
-                unit_decisions.append(("lower_priority", best_score, best_ts, best_label, uk))
-            elif incoming_score == best_score and origin_ts + _EQUAL_TIER_TIMESTAMP_TOLERANCE < best_ts:
-                unit_decisions.append(("stale_equal_priority", best_score, best_ts, best_label, uk))
-            else:
-                all_superseded = False
-                break
-
-        if not all_superseded or not unit_decisions:
-            kept_videos.append(candidate)
-            continue
-
-        reason, best_score, best_ts, best_label, _ = unit_decisions[0]
-        detail = {
-            "local": local,
-            "relative": relative,
-            "media_source": _canonical_source(media_source),
-            "media_id": str(media_id),
-            "type": mtype,
-            "incoming_score": incoming_score,
-            "library_score": best_score,
-            "origin_ts": origin_ts,
-            "library_ts": best_ts,
-            "library_file": best_label,
-            "reason": reason,
-        }
-        details.append(detail)
-        superseded_videos.append((candidate, detail))
+        kept_videos.append(candidate)
 
     if not superseded_videos:
         return {"mode": "allow", "details": [], "excluded_locals": set(), "excluded_entries": [], "message": "", "partial_message": ""}
@@ -1047,6 +1245,11 @@ def evaluate_candidates(job, candidates, config, host, store, *, defer_locals=()
         summary_msg = (
             f"媒体库已有更优版本（库内 {first_detail['library_score']} > 本批 {first_detail['incoming_score']}），"
             f"已跳过交付防止降级覆盖：{first_name}"
+        )
+    elif first_detail["reason"] == "identical_library_duplicate":
+        summary_msg = (
+            f"媒体库已存在完全相同的已归档文件（{first_detail['library_file']}，{first_detail['size']} 字节），"
+            f"已跳过重复移交防止 Symedia 历史去重卡滞：{first_name}"
         )
     else:
         summary_msg = (
@@ -1081,8 +1284,15 @@ def evaluate_candidates(job, candidates, config, host, store, *, defer_locals=()
         c for c, d in superseded_videos
         if d.get("reason") != "truncated_duration" and c["local"] in defer_set
     ]
+    job_dl_hash = str((job or {}).get("download_hash") or "")
     kept_video_cands = [
-        {"local": c["local"], "source": c.get("source") or c["local"], "history_id": c.get("history_id"), "media": c.get("media") or {}}
+        {
+            "local": c["local"],
+            "source": c.get("source") or c["local"],
+            "history_id": c.get("history_id"),
+            "download_hash": c.get("download_hash") or job_dl_hash,
+            "media": c.get("media") or {},
+        }
         for c in (kept_videos + deferred_videos)
     ]
     excluded_entries = [_build_entry_for_cleanup(c, config, existing_by_local, detail=d) for c, d in prunable_videos]
@@ -1091,12 +1301,14 @@ def evaluate_candidates(job, candidates, config, host, store, *, defer_locals=()
             "local": sub["local"],
             "source": sub.get("source") or sub["local"],
             "history_id": sub.get("history_id"),
+            "download_hash": sub.get("download_hash") or job_dl_hash,
             "media": sub.get("media") or {},
         }
         if not subtitle_scope.matches(sub_cand, kept_video_cands):
             excluded_entries.append(_build_entry_for_cleanup(sub, config, existing_by_local, detail={"reason": "superseded_video_attachment"}))
     excluded_locals = {e["local"] for e in excluded_entries}
     trunc_count = sum(1 for d in prunable_details if d.get("reason") == "truncated_duration")
+    dup_count = sum(1 for d in prunable_details if d.get("reason") == "identical_library_duplicate")
     if trunc_count == len(prunable_videos):
         partial_msg = (
             f"已拦截剔除 {trunc_count} 个异常短片残片（共 {len(excluded_entries)} 个文件），"
@@ -1104,12 +1316,17 @@ def evaluate_candidates(job, candidates, config, host, store, *, defer_locals=()
         )
     elif trunc_count > 0:
         partial_msg = (
-            f"已拦截剔除 {len(prunable_videos)} 个异常短片或低于媒体库剧集（含 {trunc_count} 个短片残片，共 {len(excluded_entries)} 个文件），"
+            f"已拦截剔除 {len(prunable_videos)} 个异常短片或重复/低规格剧集（含 {trunc_count} 个短片残片，共 {len(excluded_entries)} 个文件），"
+            f"继续交付其余 {len(kept_videos) + len(deferred_videos)} 个剧集"
+        )
+    elif dup_count == len(prunable_videos):
+        partial_msg = (
+            f"已跳过 {dup_count} 个媒体库已存在的完全重复剧集（共 {len(excluded_entries)} 个文件），"
             f"继续交付其余 {len(kept_videos) + len(deferred_videos)} 个剧集"
         )
     else:
         partial_msg = (
-            f"已防降级剔除 {len(prunable_videos)} 个低于媒体库或过期乱序剧集（共 {len(excluded_entries)} 个文件），"
+            f"已防降级剔除 {len(prunable_videos)} 个低于媒体库、过期或完全重复剧集（共 {len(excluded_entries)} 个文件），"
             f"继续交付其余 {len(kept_videos) + len(deferred_videos)} 个剧集"
         )
     return {

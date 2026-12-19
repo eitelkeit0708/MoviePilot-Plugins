@@ -88,12 +88,13 @@ _DYNAMIC_RANGE_RE = re.compile(
 )
 _H265_RE = re.compile(r"(?<![A-Za-z0-9])(?:H\.?265|HEVC)(?![A-Za-z0-9])", re.IGNORECASE)
 _H264_RE = re.compile(r"(?<![A-Za-z0-9])(?:H\.?264|AVC)(?![A-Za-z0-9])", re.IGNORECASE)
-_GROUP_TRAILING_RE = re.compile(r"(?<!WEB)[-@]([A-Za-z0-9][A-Za-z0-9_&+]{1,31})$", re.IGNORECASE)
-_GROUP_TAIL_COMPOUND_RE = re.compile(
-    r"[-@]([A-Za-z0-9][A-Za-z0-9_&+]{1,31})(?:([-.])([A-Za-z0-9][A-Za-z0-9_&+]{0,31}))?$",
+_WEB_SOURCE_RE = re.compile(r"(?<![A-Za-z0-9])WEB[\s._/\-]*(?:DL|RIP)(?![A-Za-z0-9])", re.IGNORECASE)
+_KNOWN_SOURCE_RE = re.compile(
+    r"(?:(?<![A-Za-z0-9])(?:WEB[\s._/\-]*(?:DL|RIP)|HDTV|BLU-?RAY|BDRIP|BRRIP|REMUX|BDMV|BD[\s._\-]*ISO|UHD[\s._\-]*ISO|BD(?:25|50|66|100)|ISO|DVD(?:RIP)?|HDRIP|CAM|TS|TC|SCR|MINIBD|(?:original|full)[\s._\-]+disc)(?![A-Za-z0-9])|原[盘盤])",
     re.IGNORECASE,
 )
-_EPISODE_TOKEN_RE = re.compile(r"^(?:S\d{1,3})?E\d{1,4}$", re.IGNORECASE)
+_HD_RES_RE = re.compile(r"(?<![A-Za-z0-9])(?:2160p|1080[pi]|4k|uhd)(?![A-Za-z0-9])", re.IGNORECASE)
+_GROUP_TRAILING_RE = re.compile(r"(?<!WEB)[-@]([A-Za-z0-9][A-Za-z0-9_&+]{1,31})$", re.IGNORECASE)
 _GROUP_LEADING_BRACKET_RE = re.compile(r"^\s*\[([^\[\]]{2,32})\]")
 _NON_GROUP_TOKENS = {
     "H264", "H265", "X264", "X265", "HEVC", "AVC", "AV1", "VP9",
@@ -448,8 +449,8 @@ def _load_best_version_rule_groups(subscribe_chain: Any) -> List[str]:
     return []
 
 
-def _make_torrent_candidate(title: str) -> Any:
-    norm_title = normalize_strm_stem_for_rules(title)
+def _make_torrent_candidate(title: str, *, normalized: bool = False) -> Any:
+    norm_title = title if normalized else normalize_strm_stem_for_rules(title)
     try:
         from app.sdk.media import TorrentInfo
 
@@ -479,46 +480,13 @@ def _has_applicable_ranking_group(mediainfo: Any, ranking_groups: List[str]) -> 
     return True
 
 
-def _is_non_group_token(token: str) -> bool:
-    upper = str(token or "").strip().upper()
-    return (
-        not upper
-        or upper in _NON_GROUP_TOKENS
-        or upper.isdigit()
-        or bool(_EPISODE_TOKEN_RE.fullmatch(upper))
-    )
-
-
-def _has_explicit_release_group(norm_stem: str) -> bool:
-    """Return True when the filename already carries a real release group tag."""
-    tail_match = _GROUP_TAIL_COMPOUND_RE.search(norm_stem)
-    if tail_match:
-        p1, sep, p2 = tail_match.group(1), tail_match.group(2), tail_match.group(3)
-        if sep is None:
-            if not _is_non_group_token(p1):
-                return True
-        elif sep == "-":
-            if not _is_non_group_token(p1) or not _is_non_group_token(p2):
-                return True
-        else:
-            if not _is_non_group_token(p1):
-                return True
-    try:
-        team = str(getattr(MetaInfo(norm_stem), "resource_team", None) or "").strip()
-        if team and not _is_non_group_token(team):
-            return True
-    except Exception:
-        pass
-    return False
-
-
 def score_media_filename(
     subscribe_chain: Any,
     mediainfo: Any,
     filename: str,
     rule_groups: Optional[List[str]] = None,
 ) -> Optional[int]:
-    """Score a filename using MP V3 ranking rule groups; probe only group-less STRMs to pri-1/1."""
+    """Score a library filename using MP V3 ranking rules while keeping GeneralFilter rejections intact."""
     if not subscribe_chain or not hasattr(subscribe_chain, "filter_torrents"):
         return None
     groups = list(rule_groups) if rule_groups is not None else _load_best_version_rule_groups(subscribe_chain)
@@ -533,36 +501,36 @@ def score_media_filename(
         return int(prio) if isinstance(prio, int) and prio > 0 else None
 
     norm_stem = normalize_strm_stem_for_rules(filename)
-    # Never strip a real rejected release group and substitute an official group.
-    if _has_explicit_release_group(norm_stem):
-        return 1
     base_stem = norm_stem.strip()
-    is_anime = 16 in (getattr(mediainfo, "genre_ids", None) or [])
-    _KNOWN_SOURCE_RE = re.compile(
-        r"(?<![A-Za-z0-9])(?:WEB|HDTV|BLU-?RAY|BDRIP|BRRIP|REMUX|DVD(?:RIP)?|HDRIP|CAM|TS|TC|SCR|MINIBD)(?![A-Za-z0-9])",
-        re.IGNORECASE,
-    )
-    _HD_RES_RE = re.compile(r"(?<![A-Za-z0-9])(?:2160p|1080[pi]|4k)(?![A-Za-z0-9])", re.IGNORECASE)
-    if "WEB" in norm_stem.upper():
-        probe_titles = (f"{base_stem}-ADWeb", f"{base_stem}-HHWEB")
-    elif is_anime:
-        probe_titles = (f"{base_stem}-VCB-Studio", f"{base_stem}-ADWeb", f"{base_stem}-HHWEB")
-    elif _BLURAY_RE.search(norm_stem) or _REMUX_RE.search(norm_stem):
-        probe_titles = (f"{base_stem}-CHDBits", f"{base_stem}-HHWEB")
+    if not base_stem:
+        return 1
+    # Keep the full original stem verbatim and separate synthetic neutral official-group probes
+    # with whitespace so MP's GeneralFilter exclusions (blacklisted groups, raw discs/原盘, iPad,
+    # MiniBD, AV1, UPSCALE, 720p, etc.) still reject trash sources while clean non-official or
+    # group-less archives resolve to their exact spec priority without forging specialty tiers.
+    if _BLURAY_RE.search(norm_stem) or _REMUX_RE.search(norm_stem):
+        probe_titles = (f"{base_stem} -CHDBits", f"{base_stem} -HHWEB")
+    elif _WEB_SOURCE_RE.search(norm_stem):
+        probe_titles = (f"{base_stem} -ADWeb", f"{base_stem} -HHWEB")
     elif _HD_RES_RE.search(norm_stem) and not _KNOWN_SOURCE_RE.search(norm_stem):
-        probe_titles = (f"{base_stem}-ADWeb", f"{base_stem}-CHDBits", f"{base_stem}.WEB-DL-HHWEB")
+        probe_titles = (
+            f"{base_stem} -ADWeb",
+            f"{base_stem} -HHWEB",
+            f"{base_stem} -CHDBits",
+            f"{base_stem} WEB-DL -HHWEB",
+        )
     else:
-        probe_titles = (f"{base_stem}-ADWeb", f"{base_stem}-CHDBits")
+        probe_titles = (f"{base_stem} -ADWeb", f"{base_stem} -HHWEB", f"{base_stem} -CHDBits")
     best_probe_prio = 0
     for probe_title in probe_titles:
-        probe_candidate = _make_torrent_candidate(probe_title)
+        probe_candidate = _make_torrent_candidate(probe_title, normalized=True)
         kept_probe = subscribe_chain.filter_torrents(ranking_groups, [probe_candidate], mediainfo=mediainfo)
         if kept_probe:
             prio = getattr(kept_probe[0], "pri_order", None)
             if isinstance(prio, int) and prio > best_probe_prio:
                 best_probe_prio = prio
-    if best_probe_prio > 1:
-        return best_probe_prio - 1
+    if best_probe_prio > 0:
+        return best_probe_prio
     return 1
 
 

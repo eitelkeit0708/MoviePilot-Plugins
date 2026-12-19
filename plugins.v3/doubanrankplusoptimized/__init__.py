@@ -56,8 +56,10 @@ from .wash import (
     WASH_DAYS,
     current_local_now,
     library_missing,
+    library_wash_window_expired,
     ready_to_finish,
     release_finished,
+    release_finished_on,
     wash_days,
     wash_due,
 )
@@ -130,7 +132,7 @@ class DoubanRankPlusOptimized(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/eitelkeit0708/MoviePilot-Plugins/main/icons/DouBanRankPlus.png"
     # 插件版本
-    plugin_version = "2.4.6"
+    plugin_version = "2.4.7"
     legacy_plugin_names = ("豆瓣榜单Plus优化版",)
     media_cache_ttl = 86400
     media_cache_maxsize = 1024
@@ -2613,13 +2615,19 @@ class DoubanRankPlusOptimized(_PluginBase):
                 target = self.__target_key(identity, season)
                 if target in self._successful_targets and not manual_retry_media:
                     if target in self._media_exists_targets and target not in self._subscribed_targets:
-                        status, message = Status.MEDIA_EXISTS, "媒体库已存在最高优先级版本"
+                        status, message = Status.MEDIA_EXISTS, "媒体库已存在完整版本"
                     else:
                         status, message = Status.SUBSCRIPTION_EXISTS, "相同媒体和季度已有成功处理记录"
                 elif is_tv and not seasons_info.get(season, {}).get("episodes"):
                     status, message = Status.SEASON_UNKNOWN, "MP 尚未提供有效集数"
                 else:
-                    status, message = self.__checke_and_add_subscribe(meta, mediainfo, season, save_path)
+                    allow_aged_wash = (
+                        manual_retry_media
+                        and previous.get("status") == Status.MEDIA_EXISTS.value
+                    )
+                    status, message = self.__checke_and_add_subscribe(
+                        meta, mediainfo, season, save_path, allow_aged_wash=allow_aged_wash,
+                    )
                     if target:
                         if status in (Status.SUBSCRIPTION_ADDED, Status.SUBSCRIPTION_EXISTS):
                             self._successful_targets.add(target)
@@ -3021,6 +3029,8 @@ class DoubanRankPlusOptimized(_PluginBase):
         mediainfo: MediaInfo,
         season: int | None,
         save_path,
+        *,
+        allow_aged_wash: bool = False,
     ) -> Tuple[Status, str]:
         if save_path:
             logger.info(
@@ -3158,11 +3168,26 @@ class DoubanRankPlusOptimized(_PluginBase):
                 baseline
                 and verified_missing == set()
                 and baseline.get("complete")
-                and baseline.get("current_priority") == 100
-                and release_finished(pseudo_sub, mediainfo, self.mediachain, today)
             ):
-                logger.info(f"{mediainfo.title_year} 媒体库已存在最高优先级完整版本，跳过洗版订阅")
-                return Status.MEDIA_EXISTS, "媒体库已存在最高优先级版本"
+                prio = int(baseline.get("current_priority") or 0)
+                wash_mode = "movie_wash_days" if mediainfo.type == MediaType.MOVIE else "episode_wash_days"
+                wash_limit = self._wash_days.get(wash_mode, WASH_DAYS[wash_mode])
+                can_skip_aged = (not allow_aged_wash) and prio > 1 and wash_limit > 0
+                if prio == 100 or can_skip_aged:
+                    try:
+                        finished_on = release_finished_on(pseudo_sub, mediainfo, self.mediachain, today)
+                    except Exception as error:
+                        logger.warning(f"{mediainfo.title_year} 建订前完结日期核验失败（{type(error).__name__}），降级继续建订")
+                        finished_on = None
+                    if finished_on is not None:
+                        if prio == 100:
+                            logger.info(f"{mediainfo.title_year} 媒体库已存在最高优先级完整版本，跳过洗版订阅")
+                            return Status.MEDIA_EXISTS, "媒体库已存在最高优先级版本"
+                        if can_skip_aged and library_wash_window_expired(finished_on, wash_limit, today):
+                            logger.info(
+                                f"{mediainfo.title_year} 媒体库已完整存在合规版本且完结于 {finished_on.isoformat()}（已超 {wash_limit} 天洗版期），跳过重复洗版订阅"
+                            )
+                            return Status.MEDIA_EXISTS, "媒体库已存在完结版本，超过洗版期跳过"
         target_save_path = save_path
         if self._smart_pool_routing and mediainfo.type == MediaType.TV:
             target_save_path = resolve_optimal_save_path(

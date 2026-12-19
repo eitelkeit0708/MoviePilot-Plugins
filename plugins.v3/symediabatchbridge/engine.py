@@ -1194,6 +1194,8 @@ class Engine:
                 "history_id": owned.get("history_id"),
                 "media": media,
                 "accepted_signature": entry.get("signature"),
+                "size": entry.get("size"),
+                "sha1": entry.get("sha1") or "",
             })
         decision = evaluate_candidates(job, sealed_candidates, self.config, self.host, self.store, stop=self.stop)
         mode = decision.get("mode")

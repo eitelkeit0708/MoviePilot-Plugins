@@ -19,7 +19,7 @@ from .quality_gate import (
     HD_RES_RE,
     KNOWN_SOURCE_RE,
     REMUX_RE,
-    has_explicit_release_group,
+    WEB_SOURCE_RE,
     normalize_media_stem_for_rules,
 )
 from . import subtitle_scope
@@ -903,20 +903,26 @@ class MPHost:
                 prio = getattr(kept[0], "pri_order", None)
                 return int(prio) if isinstance(prio, int) and prio > 0 else None
 
-            if has_explicit_release_group(norm_stem):
-                return 1
             base_stem = norm_stem.strip()
-            is_anime = 16 in (getattr(mediainfo, "genre_ids", None) or [])
-            if "WEB" in norm_stem.upper():
-                probe_titles = (f"{base_stem}-ADWeb", f"{base_stem}-HHWEB")
-            elif is_anime:
-                probe_titles = (f"{base_stem}-VCB-Studio", f"{base_stem}-ADWeb", f"{base_stem}-HHWEB")
-            elif BLURAY_RE.search(norm_stem) or REMUX_RE.search(norm_stem):
-                probe_titles = (f"{base_stem}-CHDBits", f"{base_stem}-HHWEB")
+            if not base_stem:
+                return 1
+            # Keep the full original stem verbatim and separate synthetic neutral official-group
+            # probes with whitespace so MP's GeneralFilter exclusions (blacklisted groups, raw discs/原盘,
+            # iPad, MiniBD, AV1, UPSCALE, 720p, etc.) still reject trash sources while clean non-official
+            # or group-less files resolve to their exact spec priority without forging VCB tiers.
+            if BLURAY_RE.search(norm_stem) or REMUX_RE.search(norm_stem):
+                probe_titles = (f"{base_stem} -CHDBits", f"{base_stem} -HHWEB")
+            elif WEB_SOURCE_RE.search(norm_stem):
+                probe_titles = (f"{base_stem} -ADWeb", f"{base_stem} -HHWEB")
             elif HD_RES_RE.search(norm_stem) and not KNOWN_SOURCE_RE.search(norm_stem):
-                probe_titles = (f"{base_stem}-ADWeb", f"{base_stem}-CHDBits", f"{base_stem}.WEB-DL-HHWEB")
+                probe_titles = (
+                    f"{base_stem} -ADWeb",
+                    f"{base_stem} -HHWEB",
+                    f"{base_stem} -CHDBits",
+                    f"{base_stem} WEB-DL -HHWEB",
+                )
             else:
-                probe_titles = (f"{base_stem}-ADWeb", f"{base_stem}-CHDBits")
+                probe_titles = (f"{base_stem} -ADWeb", f"{base_stem} -HHWEB", f"{base_stem} -CHDBits")
             best_probe_prio = 0
             for probe_title in probe_titles:
                 probe_candidate = TorrentInfo(title=probe_title, seeders=100)
@@ -925,8 +931,8 @@ class MPHost:
                     prio = getattr(kept_probe[0], "pri_order", None)
                     if isinstance(prio, int) and prio > best_probe_prio:
                         best_probe_prio = prio
-            if best_probe_prio > 1:
-                return best_probe_prio - 1
+            if best_probe_prio > 0:
+                return best_probe_prio
             return 1
         except Exception:
             return None
